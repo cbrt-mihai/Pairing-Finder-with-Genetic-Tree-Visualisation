@@ -291,7 +291,7 @@ class MultiDimensionalAnalyzer:
 
         # Handle trivial cases where collapsing results in <=1 representative
         clusters, linkage_matrix, plot_names = self.collapse_single_names(names, rep_members, rep_names)
-        if clusters and linkage_matrix and plot_names:
+        if clusters is not None and linkage_matrix is not None and linkage_matrix.size > 0 and plot_names:
             return clusters, linkage_matrix, plot_names
 
         # Perform hierarchical clustering
@@ -305,7 +305,6 @@ class MultiDimensionalAnalyzer:
                 distances = np.nan_to_num(distances, nan=1.0, posinf=1.0, neginf=1.0)
 
             linkage_matrix = linkage(distances, method=linkage_method)
-
 
         # Form flat clusters on the representative items
         cluster_labels = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
@@ -342,7 +341,7 @@ class MultiDimensionalAnalyzer:
         plot_names = []
         for rep, members in zip(rep_names, rep_members):
             if len(members) > 1:
-                plot_names.append(f"{rep} (+{len(members)-1})")
+                plot_names.append(f"{rep} (+{len(members) - 1})")
             else:
                 plot_names.append(rep)
 
@@ -390,7 +389,7 @@ class MultiDimensionalAnalyzer:
 
         # Handle trivial cases where collapsing results in <=1 representative
         clusters, linkage_matrix, plot_names = self.collapse_single_names(names, rep_members, rep_names)
-        if clusters and linkage_matrix and plot_names:
+        if clusters and (linkage_matrix is not None) and plot_names:
             return clusters, linkage_matrix, plot_names
 
         # Check for zero-length vectors when using cosine metric
@@ -415,6 +414,9 @@ class MultiDimensionalAnalyzer:
         if np.any(~np.isfinite(distances)):
             print(f"Warning: Found non-finite distances. Replacing with maximum distance.")
             distances = np.nan_to_num(distances, nan=2.0, posinf=2.0, neginf=2.0)
+
+        # Clamp n_clusters to the number of available representatives
+        n_clusters = min(n_clusters, len(names))
 
         linkage_matrix = linkage(distances, method='average')
         cluster_labels = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
@@ -449,7 +451,7 @@ class MultiDimensionalAnalyzer:
         plot_names = []
         for rep, members in zip(rep_names, rep_members):
             if len(members) > 1:
-                plot_names.append(f"{rep} (+{len(members)-1})")
+                plot_names.append(f"{rep} (+{len(members) - 1})")
             else:
                 plot_names.append(rep)
 
@@ -600,6 +602,9 @@ class MultiDimensionalAnalyzer:
         per_feature.sort(key=lambda x: x[3], reverse=True)
         top_feature_diffs = per_feature[:top_n_features]
 
+        # Top similar features: smallest absolute difference (reverse of top_feature_diffs)
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
         # Per-feature contributions to the overall score
         per_feature_contribs = []
         if metric == 'cosine':
@@ -669,8 +674,12 @@ class MultiDimensionalAnalyzer:
                 f"out of {len(sims)} other entities"
             )
 
-        lines.append("  Top differing features:")
+        lines.append("  Top differing features (biggest difference):")
         for feat, av, bv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: {av:.4f} vs {bv:.4f} (Δ={diff:.4f})")
+
+        lines.append("  Top similar features (smallest difference):")
+        for feat, av, bv, diff in top_feature_similar:
             lines.append(f"    - {feat}: {av:.4f} vs {bv:.4f} (Δ={diff:.4f})")
 
         lines.append(f"  Top features by {contrib_label}:")
@@ -695,12 +704,439 @@ class MultiDimensionalAnalyzer:
             'euclidean': euclidean,
             'per_feature_diffs': per_feature,
             'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
             'per_feature_contribs': per_feature_contribs,
             'top_contribs': top_contribs,
             'category_scores': category_scores,
             'neighbor_rank': rank,
             'total_entities_compared': len(sims)
         }
+
+    def compare_entity_to_group(self, entity_name: str, group: List[str],
+                                top_n_features: int = 10, metric: str = 'cosine') -> Dict:
+        """
+        Compare a single entity against a group of entities (using the group's centroid).
+
+        Args:
+            entity_name: Name of the entity to compare
+            group: List of entity names forming the group
+            top_n_features: Number of top features to highlight
+            metric: 'cosine' or 'euclidean'
+
+        Returns a dictionary containing:
+          - overall_score: similarity/distance between the entity and the group centroid
+          - group_centroid: the mean vector of the group
+          - top_feature_diffs: top N most differing features
+          - top_contribs: top N features by contribution to score
+          - category_scores: per-category scores (if categories defined)
+          - neighbor_rank: rank of entity among ALL entities relative to the group centroid
+        """
+        if metric not in ('cosine', 'euclidean'):
+            raise ValueError(f"metric must be 'cosine' or 'euclidean', got '{metric}'")
+        if entity_name not in self.normalized_data:
+            raise ValueError(f"Entity '{entity_name}' not found in normalized data")
+
+        missing = [m for m in group if m not in self.normalized_data]
+        if missing:
+            raise ValueError(f"Group members not found in normalized data: {missing}")
+
+        vec_entity = np.array(self.normalized_data[entity_name], dtype=float)
+
+        # Build group centroid (exclude the entity itself if it's in the group)
+        group_for_centroid = [m for m in group if m != entity_name]
+        if not group_for_centroid:
+            raise ValueError("Group is empty after excluding the target entity itself.")
+
+        group_matrix = np.array([self.normalized_data[m] for m in group_for_centroid], dtype=float)
+        centroid = np.mean(group_matrix, axis=0)
+
+        norm_e = np.linalg.norm(vec_entity)
+        norm_c = np.linalg.norm(centroid)
+
+        # Overall score
+        if metric == 'cosine':
+            overall_score = float(np.dot(vec_entity, centroid) / (norm_e * norm_c)) \
+                if norm_e > 0 and norm_c > 0 else 0.0
+        else:
+            overall_score = float(np.linalg.norm(vec_entity - centroid))
+
+        euclidean = float(np.linalg.norm(vec_entity - centroid))
+
+        # Per-feature diffs against the centroid
+        per_feature = []
+        for i, feat in enumerate(self.headers):
+            e_val = float(vec_entity[i])
+            c_val = float(centroid[i])
+            diff = abs(e_val - c_val)
+            per_feature.append((feat, e_val, c_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+
+        # Top similar features: smallest absolute difference
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions to the score
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_e * norm_c if norm_e > 0 and norm_c > 0 else 1.0
+            for i, feat in enumerate(self.headers):
+                contrib = (vec_entity[i] * centroid[i]) / denom
+                per_feature_contribs.append((feat, float(vec_entity[i]), float(centroid[i]), float(contrib)))
+        else:
+            for i, feat in enumerate(self.headers):
+                contrib = (vec_entity[i] - centroid[i]) ** 2
+                per_feature_contribs.append((feat, float(vec_entity[i]), float(centroid[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores against the centroid
+        category_scores = {}
+        if self.has_categories:
+            for cat, cat_data in self.category_normalized_data.items():
+                if entity_name not in cat_data:
+                    category_scores[cat] = None
+                    continue
+                group_cat_vecs = [np.array(cat_data[m], dtype=float)
+                                  for m in group_for_centroid if m in cat_data]
+                if not group_cat_vecs:
+                    category_scores[cat] = None
+                    continue
+                cat_centroid = np.mean(group_cat_vecs, axis=0)
+                va = np.array(cat_data[entity_name], dtype=float)
+                if metric == 'cosine':
+                    na, nc = np.linalg.norm(va), np.linalg.norm(cat_centroid)
+                    cat_score = float(np.dot(va, cat_centroid) / (na * nc)) \
+                        if na > 0 and nc > 0 else 0.0
+                else:
+                    cat_score = float(np.linalg.norm(va - cat_centroid))
+                category_scores[cat] = cat_score
+
+        # Neighbor rank: rank of the entity vs ALL other entities relative to the centroid
+        sims = []
+        for name, vec in self.normalized_data.items():
+            v = np.array(vec, dtype=float)
+            nv = np.linalg.norm(v)
+            if metric == 'cosine':
+                s = float(np.dot(centroid, v) / (norm_c * nv)) if norm_c > 0 and nv > 0 else 0.0
+            else:
+                s = float(np.linalg.norm(centroid - v))
+            sims.append((name, s))
+
+        sims.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
+        rank = next((i for i, (name, _) in enumerate(sims, start=1) if name == entity_name), None)
+
+        # Human-friendly output
+        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance'
+        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference'
+        better_label = 'higher' if metric == 'cosine' else 'lower'
+
+        lines = [
+            f"\nComparing '{entity_name}' ⇄ group of {len(group_for_centroid)}"
+            f" ({', '.join(group_for_centroid)}) [metric: {metric}]:",
+            f"  Overall {score_label} to group centroid = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance to centroid        = {euclidean:.4f}")
+        if rank is not None:
+            lines.append(
+                f"  '{entity_name}' ranks #{rank} ({better_label} is closer) "
+                f"to the group centroid out of {len(sims)} entities"
+            )
+        lines.append("  Top differing features vs. centroid:")
+        for feat, ev, cv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: entity={ev:.4f}, centroid={cv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features vs. centroid (smallest difference):")
+        for feat, ev, cv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: entity={ev:.4f}, centroid={cv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, ev, cv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (entity={ev:.4f}, centroid={cv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+
+        print("\n".join(lines))
+
+        return {
+            'entity': entity_name,
+            'group': group_for_centroid,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'group_centroid': centroid.tolist(),
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+            'neighbor_rank': rank,
+            'total_entities_compared': len(sims),
+        }
+
+    def compare_group_to_group(self, group_a: List[str], group_b: List[str],
+                               top_n_features: int = 10, metric: str = 'cosine') -> Dict:
+        """
+        Compare two groups of entities by computing and comparing their centroids.
+
+        Args:
+            group_a: List of entity names forming the first group
+            group_b: List of entity names forming the second group
+            top_n_features: Number of top features to highlight
+            metric: 'cosine' or 'euclidean'
+
+        Returns a dictionary containing:
+          - overall_score: similarity/distance between the two group centroids
+          - centroid_a: mean vector of group_a
+          - centroid_b: mean vector of group_b
+          - top_feature_diffs: top N most differing features between centroids
+          - top_contribs: top N features by contribution to score
+          - category_scores: per-category scores (if categories defined)
+        """
+        if metric not in ('cosine', 'euclidean'):
+            raise ValueError(f"metric must be 'cosine' or 'euclidean', got '{metric}'")
+
+        missing_a = [m for m in group_a if m not in self.normalized_data]
+        if missing_a:
+            raise ValueError(f"Group A members not found in normalized data: {missing_a}")
+        missing_b = [m for m in group_b if m not in self.normalized_data]
+        if missing_b:
+            raise ValueError(f"Group B members not found in normalized data: {missing_b}")
+
+        if not group_a:
+            raise ValueError("group_a is empty.")
+        if not group_b:
+            raise ValueError("group_b is empty.")
+
+        # Build centroids
+        matrix_a = np.array([self.normalized_data[m] for m in group_a], dtype=float)
+        matrix_b = np.array([self.normalized_data[m] for m in group_b], dtype=float)
+        centroid_a = np.mean(matrix_a, axis=0)
+        centroid_b = np.mean(matrix_b, axis=0)
+
+        norm_a = np.linalg.norm(centroid_a)
+        norm_b = np.linalg.norm(centroid_b)
+
+        # Overall score
+        if metric == 'cosine':
+            overall_score = float(np.dot(centroid_a, centroid_b) / (norm_a * norm_b)) \
+                if norm_a > 0 and norm_b > 0 else 0.0
+        else:
+            overall_score = float(np.linalg.norm(centroid_a - centroid_b))
+
+        euclidean = float(np.linalg.norm(centroid_a - centroid_b))
+
+        # Per-feature diffs between the two centroids
+        per_feature = []
+        for i, feat in enumerate(self.headers):
+            a_val = float(centroid_a[i])
+            b_val = float(centroid_b[i])
+            diff = abs(a_val - b_val)
+            per_feature.append((feat, a_val, b_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+
+        # Top similar features: smallest absolute difference
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions to the score
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_a * norm_b if norm_a > 0 and norm_b > 0 else 1.0
+            for i, feat in enumerate(self.headers):
+                contrib = (centroid_a[i] * centroid_b[i]) / denom
+                per_feature_contribs.append((feat, float(centroid_a[i]), float(centroid_b[i]), float(contrib)))
+        else:
+            for i, feat in enumerate(self.headers):
+                contrib = (centroid_a[i] - centroid_b[i]) ** 2
+                per_feature_contribs.append((feat, float(centroid_a[i]), float(centroid_b[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores between the two centroids
+        category_scores = {}
+        if self.has_categories:
+            for cat, cat_data in self.category_normalized_data.items():
+                vecs_a = [np.array(cat_data[m], dtype=float) for m in group_a if m in cat_data]
+                vecs_b = [np.array(cat_data[m], dtype=float) for m in group_b if m in cat_data]
+                if not vecs_a or not vecs_b:
+                    category_scores[cat] = None
+                    continue
+                cat_centroid_a = np.mean(vecs_a, axis=0)
+                cat_centroid_b = np.mean(vecs_b, axis=0)
+                if metric == 'cosine':
+                    na, nb = np.linalg.norm(cat_centroid_a), np.linalg.norm(cat_centroid_b)
+                    cat_score = float(np.dot(cat_centroid_a, cat_centroid_b) / (na * nb)) \
+                        if na > 0 and nb > 0 else 0.0
+                else:
+                    cat_score = float(np.linalg.norm(cat_centroid_a - cat_centroid_b))
+                category_scores[cat] = cat_score
+
+        # Human-friendly output
+        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance'
+        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference'
+
+        lines = [
+            f"\nComparing group A ({', '.join(group_a)}) ⇄ group B ({', '.join(group_b)}) [metric: {metric}]:",
+            f"  Overall {score_label} between centroids = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance between centroids  = {euclidean:.4f}")
+        lines.append("  Top differing features between centroids:")
+        for feat, av, bv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: A={av:.4f}, B={bv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features between centroids (smallest difference):")
+        for feat, av, bv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: A={av:.4f}, B={bv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, av, bv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (A={av:.4f}, B={bv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing for one or both groups")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+
+        print("\n".join(lines))
+
+        return {
+            'group_a': group_a,
+            'group_b': group_b,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'centroid_a': centroid_a.tolist(),
+            'centroid_b': centroid_b.tolist(),
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+        }
+
+    def print_group_data(self, group: List[str], group_name: str = "Group", top_n: int = 10,
+                         print_all_features: bool = False):
+        """
+        Print stats for a group of entities.
+
+        The output is split into two main sections:
+          1. Within-group: features that are most distinctive (high spread) or most
+             consistent (low spread) among the group members themselves.
+          2. Vs. dataset: features where the group mean differs most from / least
+             from the overall dataset mean.
+
+        Args:
+            group: List of entity names to analyze
+            group_name: Display name for the group
+            top_n: Number of top features to highlight
+            print_all_features: If True, print all features instead of just the top N
+        """
+        print(f"\n{'=' * 80}")
+        print(f"GROUP STATS: {group_name} ({len(group)} members)")
+        print(f"{'=' * 80}")
+
+        missing = [m for m in group if m not in self.normalized_data]
+        if missing:
+            print(f"Error: Members not found in data: {missing}")
+            return
+
+        print(f"Members: {', '.join(group)}")
+
+        # Compute per-feature mean and std for the group
+        group_vectors = np.array([self.normalized_data[m] for m in group], dtype=float)
+        group_mean = np.mean(group_vectors, axis=0)
+        group_std = np.std(group_vectors, axis=0)
+
+        # Compute overall dataset mean for comparison
+        all_vectors = np.array(list(self.normalized_data.values()), dtype=float)
+        overall_mean = np.mean(all_vectors, axis=0)
+
+        # Build full feature stats table: (feat, group_mean, group_std, overall_mean, deviation)
+        feature_stats = []
+        for i, feat in enumerate(self.headers):
+            deviation = abs(group_mean[i] - overall_mean[i])
+            feature_stats.append((feat, group_mean[i], group_std[i], overall_mean[i], deviation))
+
+        # ── helper: print a feature table with per-member rows ───────────────────
+        header_row = f"  {'Feature':<25} {'Group Mean':>12} {'Group Std':>12} {'Dataset Mean':>14} {'Deviation':>12}"
+        divider = f"  {'-' * 25} {'-' * 12} {'-' * 12} {'-' * 14} {'-' * 12}"
+
+        def _print_feature_rows(rows):
+            print(header_row)
+            print(divider)
+            for feat, mean, std, overall, deviation in rows:
+                direction = "▲" if mean > overall else ("▼" if mean < overall else "=")
+                print(f"  {feat:<25} {mean:>12.4f} {std:>12.4f} {overall:>14.4f} {direction}{deviation:>11.4f}")
+                for member in group:
+                    member_val = self.normalized_data[member][self.headers.index(feat)]
+                    print(f"    {'':3}{member:<22} {member_val:>12.4f}")
+
+        display_n = None if print_all_features else top_n
+        label_prefix = "All" if print_all_features else f"Top {top_n}"
+
+        # ════════════════════════════════════════════════════════════════════════
+        # SECTION 1 — Within-group: most distinctive (highest std among members)
+        # ════════════════════════════════════════════════════════════════════════
+        print(f"\n{'─' * 80}")
+        print(f"SECTION 1 — Within-group: {label_prefix} most distinctive features")
+        print(f"  (features with the highest spread / disagreement among group members)")
+        print(f"{'─' * 80}")
+        within_distinctive = sorted(feature_stats, key=lambda x: x[2], reverse=True)
+        _print_feature_rows(within_distinctive if display_n is None else within_distinctive[:display_n])
+
+        # ════════════════════════════════════════════════════════════════════════
+        # SECTION 2 — Within-group: most similar (lowest std among members)
+        # ════════════════════════════════════════════════════════════════════════
+        print(f"\n{'─' * 80}")
+        print(f"SECTION 2 — Within-group: {label_prefix} most similar/consistent features")
+        print(f"  (features where group members agree most with each other)")
+        print(f"{'─' * 80}")
+        within_similar = sorted(feature_stats, key=lambda x: x[2])
+        _print_feature_rows(within_similar if display_n is None else within_similar[:display_n])
+
+        # ════════════════════════════════════════════════════════════════════════
+        # SECTION 3 — Vs. dataset: most distinctive (highest deviation from mean)
+        # ════════════════════════════════════════════════════════════════════════
+        print(f"\n{'─' * 80}")
+        print(f"SECTION 3 — Vs. dataset: {label_prefix} most distinctive features")
+        print(f"  (features where the group mean differs most from the overall dataset average)")
+        print(f"{'─' * 80}")
+        vs_distinctive = sorted(feature_stats, key=lambda x: x[4], reverse=True)
+        _print_feature_rows(vs_distinctive if display_n is None else vs_distinctive[:display_n])
+
+        # ════════════════════════════════════════════════════════════════════════
+        # SECTION 4 — Vs. dataset: most similar (lowest deviation from mean)
+        # ════════════════════════════════════════════════════════════════════════
+        print(f"\n{'─' * 80}")
+        print(f"SECTION 4 — Vs. dataset: {label_prefix} most similar features")
+        print(f"  (features where the group mean is closest to the overall dataset average)")
+        print(f"{'─' * 80}")
+        vs_similar = sorted(feature_stats, key=lambda x: x[4])
+        _print_feature_rows(vs_similar if display_n is None else vs_similar[:display_n])
+
+        # Per-category stats (if categories are defined)
+        if self.has_categories:
+            print(f"\nPer-category mean vectors:")
+            for cat, cat_data in self.category_normalized_data.items():
+                cat_vecs = [np.array(cat_data[m], dtype=float) for m in group if m in cat_data]
+                if not cat_vecs:
+                    print(f"  {cat}: no data")
+                    continue
+                cat_mean = np.mean(cat_vecs, axis=0)
+                cat_norm = float(np.linalg.norm(cat_mean))
+                print(
+                    f"  {cat}: centroid norm = {cat_norm:.4f}  (mean vector: [{', '.join(f'{v:.3f}' for v in cat_mean)}])")
 
     def comprehensive_analysis(self, n_clusters=4, metric='cosine'):
         """
@@ -910,7 +1346,7 @@ class MultiDimensionalAnalyzer:
                         pname = palette_name.lower()
                         if pname in ('okabe_ito', 'okabe', 'colorblind'):
                             okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                                          '#0072B2', '#D55E00', '#CC79A7', '#000000']
+                                         '#0072B2', '#D55E00', '#CC79A7', '#000000']
                             if n_clusters is not None and n_clusters <= len(okabe_ito):
                                 palette = okabe_ito[:n_clusters]
                             else:
@@ -947,7 +1383,7 @@ class MultiDimensionalAnalyzer:
                     else:
                         # Default behavior: prefer Okabe-Ito for small k, else tab20
                         okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                                      '#0072B2', '#D55E00', '#CC79A7', '#000000']
+                                     '#0072B2', '#D55E00', '#CC79A7', '#000000']
                         if n_clusters is not None and n_clusters <= len(okabe_ito):
                             palette = okabe_ito[:n_clusters]
                         else:
@@ -965,7 +1401,8 @@ class MultiDimensionalAnalyzer:
                     palette = [cmap(i % 10) for i in range(max(10, n_clusters or 10))]
             import matplotlib.colors as mcolors
             # Ensure colors are matplotlib color strings (hex) for link_color_func compatibility
-            color_for_label = {lab: mcolors.to_hex(palette[(lab-1) % len(palette)]) for lab in range(1, n_clusters+1)}
+            color_for_label = {lab: mcolors.to_hex(palette[(lab - 1) % len(palette)]) for lab in
+                               range(1, n_clusters + 1)}
 
             # link_color_func uses node id (int) and should return color
             def link_color_func(node_id):
@@ -982,7 +1419,7 @@ class MultiDimensionalAnalyzer:
         # Always show labels, with chosen coloring behavior
         dn = dendrogram(linkage_matrix, **dendro_kwargs)
 
-    # If flat coloring, also color the leaf labels to make clusters visually distinct
+        # If flat coloring, also color the leaf labels to make clusters visually distinct
         if color_by == 'flat':
             try:
                 ax = plt.gca()
@@ -1064,8 +1501,6 @@ class MultiDimensionalAnalyzer:
             except Exception:
                 # Fail silently on any plotting oddities; colors are an enhancement only
                 pass
-
-        
 
         plt.title(title, fontsize=16, pad=20)
         plt.xlabel('Distance', fontsize=14)
@@ -1214,11 +1649,13 @@ def feature_importance_analysis(num_clusters: int = 5, num_top_features: int = 1
 
     return results
 
+
 def print_similar_entities(entity_name: str, top_n: int = 5, metric: str = "euclidean"):
     try:
         analyzer.find_similar_entities(entity_name, top_n=top_n, metric=metric)
     except ValueError as e:
         print(f"Error: {e}")
+
 
 def print_compare_entities(first_entity_name: str, second_entity_name: str, top_n: int = 5, metric: str = "euclidean"):
     try:
@@ -1226,7 +1663,23 @@ def print_compare_entities(first_entity_name: str, second_entity_name: str, top_
     except ValueError as e:
         print(f"Error: {e}")
 
-def create_plot_dendrogram(title: str = "Dendrogram", save_path_name: str = None, num_clusters: int = 5, per_category_dendrogram: bool = False):
+
+def print_compare_entity_to_group(entity_name: str, group: List[str], top_n: int = 5, metric: str = "euclidean"):
+    try:
+        analyzer.compare_entity_to_group(entity_name, group, top_n_features=top_n, metric=metric)
+    except ValueError as e:
+        print(f"Error: {e}")
+
+
+def print_compare_group_to_group(group_a: List[str], group_b: List[str], top_n: int = 5, metric: str = "euclidean"):
+    try:
+        analyzer.compare_group_to_group(group_a, group_b, top_n_features=top_n, metric=metric)
+    except ValueError as e:
+        print(f"Error: {e}")
+
+
+def create_plot_dendrogram(title: str = "Dendrogram", save_path_name: str = None, num_clusters: int = 5,
+                           per_category_dendrogram: bool = False):
     print("\n\n" + "=" * 80)
     print("GENERATING DENDROGRAM")
     print("=" * 80)
@@ -1332,6 +1785,7 @@ def create_plot_dendrogram(title: str = "Dendrogram", save_path_name: str = None
             except Exception as e:
                 print(f"Error generating dendrograms for category '{category}': {e}")
 
+
 # Example usage
 if __name__ == "__main__":
     # Example: categories may map to a single (start,end) tuple or a list/tuple of ranges.
@@ -1386,13 +1840,17 @@ if __name__ == "__main__":
     print_similar_entities('Mordekaiser', top_n=5, metric=metric)
 
     print_compare_entities('Aatrox', 'Rek\'Sai', top_n=5, metric=metric)
-    print_compare_entities('Aatrox', 'Mordekaiser',  top_n=5, metric=metric)
-    print_compare_entities('Rek\'Sai', 'Mordekaiser',  top_n=5, metric=metric)
+    print_compare_entities('Aatrox', 'Mordekaiser', top_n=5, metric=metric)
+    print_compare_entities('Rek\'Sai', 'Mordekaiser', top_n=5, metric=metric)
+    print_compare_entity_to_group('Aatrox', ['Rek\'Sai', 'Mordekaiser'], top_n=3, metric=metric)
+    print_compare_group_to_group(['Aatrox', 'Ahri'], ['Rek\'Sai', 'Mordekaiser'], top_n=3, metric=metric)
+
+    analyzer.print_group_data(['Rek\'Sai', 'Mordekaiser'], group_name="Rek-Morde", top_n=5, print_all_features=False)
 
     # Plot dendrogram
     dendrogram_title = "Champion Dendrogram"
     save_path_name = "league_champion_dendrogram"
-    n_clusters = 5
+    n_clusters = 8
 
     create_plot_dendrogram(dendrogram_title, save_path_name, n_clusters)
 
@@ -1410,7 +1868,7 @@ if __name__ == "__main__":
     print("3. ✓ Finding similar entities")
     print("4. ✓ Dendrogram visualization")
     print("5. ✓ Results export to JSON")
-    
+
     print("\nGenerated Files:")
     print("- Dendrogram visualization")
     print("- Analysis results JSON")
