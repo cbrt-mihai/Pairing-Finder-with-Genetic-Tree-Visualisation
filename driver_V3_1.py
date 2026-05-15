@@ -1138,6 +1138,8 @@ class MultiDimensionalAnalyzer:
                 print(
                     f"  {cat}: centroid norm = {cat_norm:.4f}  (mean vector: [{', '.join(f'{v:.3f}' for v in cat_mean)}])")
 
+        print()
+
     def comprehensive_analysis(self, n_clusters=4, metric='cosine'):
         """
         Run comprehensive analysis on all data
