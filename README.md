@@ -2,7 +2,16 @@
 
 ## Overview
 
-`Pairing Finder with Genetic Tree Visualisation`, or `MultiDimensionalAnalyzer` is a flexible Python tool for analyzing, clustering, and visualizing multi-dimensional data. It works with any CSV dataset containing entities (rows) with numerical features (columns).
+`Pairing Finder with Genetic Tree Visualisation` (`MultiDimensionalAnalyzer`) is a flexible Python tool for analyzing, clustering, visualizing, and **matchmaking** multi-dimensional data. It works with any CSV dataset containing entities (rows) with numerical features (columns).
+
+The current entry point is **`driver_V4.py`**, which includes everything from V3.1 plus a **matchmaker mode** for forming fixed-size teams from weighted stats (e.g. balanced skill lobbies, similar playstyle groups, or diverse squads).
+
+| File | Purpose |
+| --- | --- |
+| `driver_V4.py` | Latest driver — clustering, dendrograms, comparisons, **matchmaking** |
+| `driver_V3_1.py` | Previous version (clustering only) |
+| `patch_16.7.1_champStats.csv` | Sample League of Legends champion stats |
+| `hunt_showdown_1896_players.csv` | Sample Hunt Showdown 1896 hunter stats (30 players) |
 
 ## Table of Contents
 
@@ -10,14 +19,18 @@
 2. [Installation & Dependencies](#installation--dependencies)
 3. [Basic Usage](#basic-usage)
 4. [Advanced Features](#advanced-features)
-5. [Customization Guide](#customization-guide)
-6. [Extending the Tool](#extending-the-tool)
-7. [API Reference](#api-reference)
+5. [Matchmaker Mode (V4)](#matchmaker-mode-v4)
+6. [Customization Guide](#customization-guide)
+7. [Extending the Tool](#extending-the-tool)
+8. [API Reference](#api-reference)
 
 ---
 ## Quick Start
-```
-python from main_latest_generalized_custom_colors_V3_1 import MultiDimensionalAnalyzer
+
+### Clustering & dendrograms
+
+```python
+from driver_V4 import MultiDimensionalAnalyzer
 
 # 1. Create analyzer
 analyzer = MultiDimensionalAnalyzer()
@@ -38,26 +51,65 @@ analyzer.find_similar_entities('EntityName', top_n=5)
 analyzer.compare_entities('EntityA', 'EntityB', top_n_features=10)
 
 # 7. Visualize
-analyzer.plot_dendrogram( results['full_linkage'], results['names'], title=latex_unknown_tag
-``` 
+analyzer.plot_dendrogram(
+    results['full_linkage'],
+    results['names'],
+    title="Entity Dendrogram",
+    save_path="dendrogram.png",
+    show=False,
+)
+```
 
----
+### Matchmaking (V4)
+
+```python
+from driver_V4 import MultiDimensionalAnalyzer, MatchmakerSpec
+
+analyzer = MultiDimensionalAnalyzer()
+analyzer.load_data_from_csv("hunt_showdown_1896_players.csv")
+analyzer.normalize_all_data(method='minmax_positive')
+
+spec = MatchmakerSpec(
+    n_teams=6,
+    team_size=5,
+    feature_weights={'KDR': 2.0, 'Win Rate': 1.5, 'Headshot Pct': 1.0},
+    objective='balanced',
+    random_seed=1896,
+)
+
+results = analyzer.matchmake(spec)
+analyzer.plot_matchmake_team_charts(
+    results,
+    save_path_stem="hunt_showdown_teams",  # writes _by_stat.png and _by_team.png
+    show=False,
+)
+analyzer.export_matchmake_results(results, "hunt_showdown_teams.json")
+```
+
+Run the full demo (champion clustering + Hunt matchmaking):
+
+```shell
+python driver_V4.py
+```
+
 
 ## Installation & Dependencies
 
 ### Required Packages
-```python 
-import numpy as np 
-import csv 
-import json from scipy.cluster.hierarchy 
-import dendrogram, linkage, fcluster from scipy.spatial.distance 
-import pdist, squareform 
-import matplotlib.pyplot as plt 
+
+```python
+import numpy as np
+import csv
+import json
+from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+from scipy.spatial.distance import pdist, squareform
+import matplotlib.pyplot as plt
 from typing import Dict, List, Tuple, Optional, Union
-``` 
+```
 
 ### Install via pip
-```shell script
+
+```shell
 pip install numpy scipy matplotlib
 ```
 
@@ -181,6 +233,110 @@ results = analyzer.comprehensive_analysis(n_clusters=4)
 # - Category agreement within clusters
 # - Cross-category consistency scores
 ```
+
+## Matchmaker Mode (V4)
+
+In addition to hierarchical clustering, `driver_V4.py` can **form teams** from your data using configurable specs: how many teams, how many members per team, which columns matter (and their weights), and what optimization goal to use.
+
+This is separate from dendrogram clustering — matchmaking produces fixed-size teams optimized for a chosen objective.
+
+### `MatchmakerSpec`
+
+```python
+from driver_V4 import MatchmakerSpec
+
+spec = MatchmakerSpec(
+    n_teams=6,                    # number of teams
+    team_size=5,                  # uniform size (or use team_sizes=[3, 3, 4])
+    feature_weights={             # per-column importance
+        'KDR': 2.0,
+        'Win Rate': 1.5,
+        'Headshot Pct': 1.0,
+        'Extract Rate': 0.3,
+    },
+    category_weights=None,        # optional: weight whole categories instead
+    objective='balanced',         # 'balanced' | 'similar' | 'diverse'
+    metric='euclidean',           # 'euclidean' | 'cosine'
+    entity_pool=None,             # optional subset of entities
+    exclude_entities=None,
+    fixed_assignments=None,       # e.g. {1: ['PlayerA'], 2: ['PlayerB']}
+    random_seed=1896,
+    refine_swaps=2000,            # swap refinement iterations
+)
+```
+
+### Objectives
+
+| Objective | Behavior |
+| --- | --- |
+| `'balanced'` | Snake-draft on weighted strength, then swap refinement so team centroids stay close — **fair / even teams** |
+| `'similar'` | Groups alike entities together — **training squads / playstyle groups** |
+| `'diverse'` | Maximizes spread within each team — **complementary skill coverage** |
+
+### Team size rules
+
+- Provide **`team_size`** for uniform teams: `n_teams × team_size` must equal the entity pool size.
+- Provide **`team_sizes`** for variable teams: list length must equal `n_teams`, and the sum must equal the pool size.
+- If neither is set, entities are divided as evenly as possible across `n_teams`.
+
+### Run matchmaking
+
+```python
+analyzer = MultiDimensionalAnalyzer()
+analyzer.load_data_from_csv("hunt_showdown_1896_players.csv")
+analyzer.normalize_all_data(method='minmax_positive')
+
+results = analyzer.matchmake(spec)
+
+# results contains:
+# - teams: Dict[team_id -> List[entity_names]]
+# - team_stats: per-team strength, centroid, internal cohesion
+# - objective_score: lower is better
+# - feature_weights: resolved per-column weights
+```
+
+### Team profile charts
+
+`plot_matchmake_team_charts()` always generates **two** bar charts from the same data:
+
+| Output file | Layout |
+| --- | --- |
+| `{stem}_by_stat.png` | X-axis = stat; bars grouped by team |
+| `{stem}_by_team.png` | X-axis = team; bars grouped by stat |
+
+```python
+analyzer.plot_matchmake_team_charts(
+    results,
+    features=['KDR', 'Win Rate', 'Headshot Pct', 'Extract Rate'],
+    title_prefix="Hunt Showdown 1896 — Team Profiles",
+    save_path_stem="hunt_showdown_teams",
+    show=False,
+)
+```
+
+Use `plot_matchmake_teams(..., group_by='feature'|'team')` for a single chart.
+
+### Export matchmaking results
+
+```python
+analyzer.export_matchmake_results(results, "hunt_showdown_teams.json")
+```
+
+### Helper: `run_matchmaker()`
+
+Module-level helper that runs matchmaking on the global `analyzer` instance and saves both charts:
+
+```python
+from driver_V4 import run_matchmaker, MatchmakerSpec
+
+run_matchmaker(
+    MatchmakerSpec(n_teams=4, team_size=5, objective='balanced'),
+    plot_features=['KDR', 'Win Rate'],
+    save_plot_path="teams",       # writes teams_by_stat.png and teams_by_team.png
+    export_path="teams.json",
+)
+```
+
 ## Customization Guide
 ### Normalization Methods
 Choose based on your data characteristics:
@@ -565,11 +721,31 @@ Export clustering results to JSON file.
 - `filename`: Output filename (default: `"analysis_results.json"`)
 
 **Example:**
-``` python
+```python
 analyzer.export_results(results, "my_analysis.json")
 ```
+
+#### Matchmaker (V4)
+
+##### `MatchmakerSpec`
+Dataclass configuring team formation. See [Matchmaker Mode (V4)](#matchmaker-mode-v4) for full field descriptions.
+
+##### `matchmake(spec: MatchmakerSpec) -> Dict`
+Form teams from normalized data. Requires `normalize_all_data()` first.
+
+**Returns:** `teams`, `team_sizes`, `objective`, `objective_score`, `team_stats`, `feature_weights`, `metric`
+
+##### `plot_matchmake_teams(results, features=None, group_by='feature'|'team', ...)`
+Single bar chart of team mean profiles. `group_by='feature'` (default) or `'team'`.
+
+##### `plot_matchmake_team_charts(results, save_path_stem=None, ...)`
+Generates both `_by_stat.png` and `_by_team.png` charts.
+
+##### `export_matchmake_results(results, filename="matchmake_results.json")`
+Export team assignments and stats to JSON.
+
 ### Helper Functions (module-level)
-These are defined at module level and operate on a global instance, making it easy to call common workflows from a script: `analyzer`
+These are defined at module level and operate on a global `analyzer` instance, making it easy to call common workflows from a script.
 ##### `feature_importance_analysis(num_clusters=5, num_top_features=10, num_characteristics=5)`
 Run `comprehensive_analysis` and print feature importance for each cluster.
 ##### `print_similar_entities(entity_name, top_n=5, metric='euclidean')`
@@ -583,9 +759,17 @@ Generate and save three dendrogram variants from `results`:
 3. Maximally-distinct palette dendrogram (`<name>_distinct.png`)
 
 Optionally also generates per-category dendrograms when `per_category_dendrogram=True`.
+
+##### `run_matchmaker(spec, plot_features=None, save_plot_path=None, export_path=...)`
+Run `matchmake()` on the global `analyzer`, save **both** team profile charts (`*_by_stat.png` and `*_by_team.png`), and export JSON.
+
 ## Common Use Cases
 ### Use Case 1: Game Character Analysis
-``` python
+
+```python
+from driver_V4 import MultiDimensionalAnalyzer, feature_importance_analysis
+from driver_V4 import print_similar_entities, print_compare_entities, create_plot_dendrogram
+
 analyzer = MultiDimensionalAnalyzer()
 analyzer.load_data_from_csv("champion_stats.csv")
 # categories are auto-inferred; or override:
@@ -621,6 +805,48 @@ analyzer.normalize_all_data(method='standard')
 results = analyzer.comprehensive_analysis(n_clusters=8, metric='euclidean')
 analyzer.export_results(results, "product_clusters.json")
 ```
+
+### Use Case 4: Hunt Showdown 1896 — Balanced Teams (V4)
+
+Use the bundled mock hunter dataset to test matchmaking. The CSV has 30 hunters with 19 stats (KDR, Win Rate, Extract Rate, Boss Damage, etc.).
+
+```python
+from driver_V4 import MultiDimensionalAnalyzer, MatchmakerSpec
+
+hunt_analyzer = MultiDimensionalAnalyzer()
+hunt_analyzer.load_data_from_csv("hunt_showdown_1896_players.csv")
+hunt_analyzer.normalize_all_data(method='minmax_positive')
+
+hunt_spec = MatchmakerSpec(
+    n_teams=6,
+    team_size=5,
+    feature_weights={
+        'KDR': 2.0,
+        'Win Rate': 1.5,
+        'Headshot Pct': 1.0,
+        'Extract Rate': 0.3,   # down-weight stealth for combat lobbies
+    },
+    objective='balanced',
+    random_seed=1896,
+    refine_swaps=3000,
+)
+
+hunt_results = hunt_analyzer.matchmake(hunt_spec)
+hunt_analyzer.plot_matchmake_team_charts(
+    hunt_results,
+    features=['KDR', 'Win Rate', 'Headshot Pct', 'Extract Rate', 'Boss Damage Per Match'],
+    title_prefix="Hunt Showdown 1896 — Team Profiles",
+    save_path_stem="hunt_showdown_teams",
+    show=False,
+)
+hunt_analyzer.export_matchmake_results(hunt_results, "hunt_showdown_teams.json")
+```
+
+**Generated files:**
+- `hunt_showdown_teams_by_stat.png`
+- `hunt_showdown_teams_by_team.png`
+- `hunt_showdown_teams.json`
+
 ## Troubleshooting
 ### Issue: "Entity not found"
 **Solution:** Check entity names match exactly (case-sensitive)
@@ -648,6 +874,18 @@ for n in [3, 4, 5, 6]:
 ```
 ### Issue: Dendrogram looks flat / many zero-height merges
 **Solution:** This usually means many entities share identical normalized vectors. They are automatically collapsed into single representative leaves annotated with `(+N)`. This is expected behavior and does not affect cluster assignments.
+
+### Issue: "Team sizes sum to X but entity pool has Y members"
+**Solution:** Matchmaking requires an exact fit. Either adjust `n_teams` / `team_size`, use `team_sizes` with the correct sum, or pass `entity_pool` with exactly the right number of entities.
+
+```python
+pool = list(analyzer.data.keys())[:20]  # 4 teams × 5 = 20
+spec = MatchmakerSpec(n_teams=4, team_size=5, entity_pool=pool, objective='balanced')
+```
+
+### Issue: Unknown feature in `feature_weights`
+**Solution:** Column names must match CSV headers exactly (case-sensitive). List available columns with `print(analyzer.headers)`.
+
 ## Best Practices
 1. **Always normalize your data** before analysis
 2. **Choose normalization based on data type:**
@@ -660,12 +898,15 @@ for n in [3, 4, 5, 6]:
 5. **Use `compare_entities`** to understand why two entities ended up in the same or different clusters
 6. **Use `analyze_feature_importance`** to understand what drives each cluster
 7. **Export results** for reproducibility
+8. **For matchmaking**, normalize first, then pick `objective` and weights to match your lobby goal (fair teams vs. similar groups vs. diverse squads)
+9. **Use `plot_matchmake_team_charts`** to compare team profiles in both layouts (by stat and by team)
 
 ## Version History
 - **v1.0**: Initial release with core clustering functionality
 - **v2.0**: Added auto-category detection
 - **v2.1**: Improved dendrogram visualization for large datasets
 - **v3.0**: Enhanced error handling and validation
-- **v3.1**: Custom color palettes for dendrograms; method; `analyze_feature_importance` built into the class; support for multiple disjoint feature ranges per category; auto-inference of categories from feature count; `euclidean` metric support in ; duplicate vector collapsing with multiplicity labels; `show` / `figsize` parameters for ; module-level helper functions `compare_entities``find_similar_entities``plot_dendrogram`
+- **v3.1** (`driver_V3_1.py`): Custom color palettes for dendrograms; `analyze_feature_importance`; multiple disjoint feature ranges per category; auto-inference of categories; `euclidean` metric support; duplicate vector collapsing; `compare_entities` / `find_similar_entities` / `plot_dendrogram` enhancements; module-level helper functions
+- **v4.0** (`driver_V4.py`): **Matchmaker mode** — `MatchmakerSpec`, `matchmake()`, weighted feature/category team building, `balanced` / `similar` / `diverse` objectives, fixed assignments, swap refinement; `plot_matchmake_teams` and `plot_matchmake_team_charts` (dual chart output); `export_matchmake_results`; `run_matchmaker` helper; Hunt Showdown 1896 sample dataset
 
-**Questions or Issues?** Check the example usage in the `__main__` block of `driver_V3_1.py`
+**Questions or Issues?** Check the example usage in the `__main__` block of `driver_V4.py`.
