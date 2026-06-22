@@ -2096,6 +2096,24 @@ class MultiDimensionalAnalyzer:
             json.dump(export_data, f, indent=2)
         print(f"\n✓ Matchmake results exported to {filename}")
 
+    def _compute_team_feature_means(
+            self,
+            results: Dict,
+            features: List[str],
+    ) -> Tuple[List[int], np.ndarray]:
+        """Return (team_ids, means_matrix) where means_matrix shape is (n_teams, n_features)."""
+        team_ids = sorted(results['teams'].keys())
+        means_matrix = []
+        for team_id in team_ids:
+            members = results['teams'][team_id]
+            row = []
+            for feat in features:
+                idx = self.headers.index(feat)
+                vals = [self.normalized_data[m][idx] for m in members]
+                row.append(float(np.mean(vals)))
+            means_matrix.append(row)
+        return team_ids, np.array(means_matrix, dtype=float)
+
     def plot_matchmake_teams(
             self,
             results: Dict,
@@ -2103,6 +2121,7 @@ class MultiDimensionalAnalyzer:
             title: str = "Team Profiles",
             save_path: Optional[str] = None,
             show: bool = True,
+            group_by: Literal['feature', 'team'] = 'feature',
     ):
         """
         Bar chart comparing team mean profiles on selected features.
@@ -2113,6 +2132,8 @@ class MultiDimensionalAnalyzer:
             title: Chart title
             save_path: Optional PNG path
             show: Whether to display interactively
+            group_by: 'feature' — x-axis is stat, bars grouped by team (default);
+                      'team' — x-axis is team, bars grouped by stat
         """
         if features is None:
             weight_items = sorted(
@@ -2124,31 +2145,47 @@ class MultiDimensionalAnalyzer:
         if missing:
             raise ValueError(f"Unknown features: {missing}")
 
-        team_ids = sorted(results['teams'].keys())
+        team_ids, means_matrix = self._compute_team_feature_means(results, features)
         n_teams = len(team_ids)
         n_feats = len(features)
-        x = np.arange(n_feats)
-        width = 0.8 / max(n_teams, 1)
 
-        fig, ax = plt.subplots(figsize=(max(10, n_feats * 1.2), 6))
-        colors = self._generate_distinct_colors(n_teams)
+        if group_by == 'feature':
+            x = np.arange(n_feats)
+            width = 0.8 / max(n_teams, 1)
+            fig, ax = plt.subplots(figsize=(max(10, n_feats * 1.2), 6))
+            colors = self._generate_distinct_colors(n_teams)
 
-        for i, team_id in enumerate(team_ids):
-            members = results['teams'][team_id]
-            means = []
-            for feat in features:
-                idx = self.headers.index(feat)
-                vals = [self.normalized_data[m][idx] for m in members]
-                means.append(float(np.mean(vals)))
-            offset = (i - (n_teams - 1) / 2) * width
-            ax.bar(x + offset, means, width, label=f'Team {team_id}', color=colors[i])
+            for i, team_id in enumerate(team_ids):
+                offset = (i - (n_teams - 1) / 2) * width
+                ax.bar(
+                    x + offset, means_matrix[i], width,
+                    label=f'Team {team_id}', color=colors[i],
+                )
 
-        ax.set_xlabel('Feature')
+            ax.set_xlabel('Feature')
+            ax.set_xticks(x)
+            ax.set_xticklabels(features, rotation=45, ha='right')
+            ax.legend(title='Team')
+        else:
+            x = np.arange(n_teams)
+            width = 0.8 / max(n_feats, 1)
+            fig, ax = plt.subplots(figsize=(max(10, n_teams * 1.5), 6))
+            colors = self._generate_distinct_colors(n_feats)
+
+            for j, feat in enumerate(features):
+                offset = (j - (n_feats - 1) / 2) * width
+                ax.bar(
+                    x + offset, means_matrix[:, j], width,
+                    label=feat, color=colors[j],
+                )
+
+            ax.set_xlabel('Team')
+            ax.set_xticks(x)
+            ax.set_xticklabels([f'Team {tid}' for tid in team_ids])
+            ax.legend(title='Feature', bbox_to_anchor=(1.02, 1), loc='upper left')
+
         ax.set_ylabel('Mean (normalized)')
         ax.set_title(title)
-        ax.set_xticks(x)
-        ax.set_xticklabels(features, rotation=45, ha='right')
-        ax.legend()
         plt.tight_layout()
 
         if save_path:
@@ -2159,6 +2196,44 @@ class MultiDimensionalAnalyzer:
             plt.show()
         else:
             plt.close()
+
+    def plot_matchmake_team_charts(
+            self,
+            results: Dict,
+            features: Optional[List[str]] = None,
+            title_prefix: str = "Team Profiles",
+            save_path_stem: Optional[str] = None,
+            show: bool = False,
+    ):
+        """
+        Generate both team-profile bar charts: grouped by stat and grouped by team.
+
+        Args:
+            results: Output from matchmake()
+            features: Column names to plot (default: top 8 by weight)
+            title_prefix: Base title for both charts
+            save_path_stem: If set, saves ``{stem}_by_stat.png`` and ``{stem}_by_team.png``
+            show: Whether to display the second chart interactively
+        """
+        by_stat_path = f"{save_path_stem}_by_stat.png" if save_path_stem else None
+        by_team_path = f"{save_path_stem}_by_team.png" if save_path_stem else None
+
+        self.plot_matchmake_teams(
+            results,
+            features=features,
+            title=f"{title_prefix} (by stat)",
+            save_path=by_stat_path,
+            group_by='feature',
+            show=False,
+        )
+        self.plot_matchmake_teams(
+            results,
+            features=features,
+            title=f"{title_prefix} (by team)",
+            save_path=by_team_path,
+            group_by='team',
+            show=show,
+        )
 
     def collapse_single_names(self, names, rep_members, rep_names):
         if len(names) <= 1:
@@ -2191,8 +2266,9 @@ def run_matchmaker(
 
     Args:
         spec: MatchmakerSpec configuration
-        plot_features: Features to show in the team profile chart
-        save_plot_path: Optional PNG path for the chart
+        plot_features: Features to show in the team profile charts
+        save_plot_path: Base path stem or ``.png`` path; saves both ``*_by_stat.png``
+            and ``*_by_team.png`` (extension stripped if present)
         export_path: JSON export path (None to skip export)
 
     Returns:
@@ -2201,10 +2277,13 @@ def run_matchmaker(
     results = analyzer.matchmake(spec)
 
     if plot_features is not None or save_plot_path is not None:
-        analyzer.plot_matchmake_teams(
+        stem = save_plot_path
+        if stem and stem.lower().endswith('.png'):
+            stem = stem[:-4]
+        analyzer.plot_matchmake_team_charts(
             results,
             features=plot_features,
-            save_path=save_plot_path,
+            save_path_stem=stem,
             show=save_plot_path is None,
         )
 
@@ -2473,53 +2552,38 @@ if __name__ == "__main__":
     analyzer.export_results(results, results_file_path)
 
     # ============================================================================
-    # EXAMPLE 3: Matchmaker mode (team formation)
+    # EXAMPLE 3: Matchmaker mode — Hunt Showdown 1896
     # ============================================================================
     print("\n\n" + "=" * 80)
-    print("EXAMPLE 3: MATCHMAKER — BALANCED TEAMS")
+    print("EXAMPLE 3: MATCHMAKER — HUNT SHOWDOWN 1896 BALANCED TRIOS")
     print("=" * 80)
 
-    # Form 8 teams of 2 champions each, weighting tank stats heavily
-    match_pool = list(analyzer.data.keys())[:16]
-    match_spec = MatchmakerSpec(
-        n_teams=8,
-        team_size=2,
-        entity_pool=match_pool,
+    hunt_analyzer = MultiDimensionalAnalyzer()
+    hunt_analyzer.load_data_from_csv("hunt_showdown_1896_players.csv")
+    hunt_analyzer.normalize_all_data(method='minmax_positive')
+
+    hunt_spec = MatchmakerSpec(
+        n_teams=6,
+        team_size=5,
         feature_weights={
-            'HP': 2.0,
-            'Armor': 1.5,
-            'Spell Block': 1.0,
-            'Attack Damage': 0.5,
+            'KDR': 2.0,
+            'Win Rate': 1.5,
+            'Headshot Pct': 1.0,
+            'Extract Rate': 0.3,  # down-weight stealth for combat-focused lobbies
         },
         objective='balanced',
-        metric='euclidean',
-        random_seed=42,
+        random_seed=1896,
         refine_swaps=3000,
     )
-    match_results = run_matchmaker(
-        match_spec,
-        plot_features=['HP', 'Armor', 'Attack Damage', 'Move Speed'],
-        save_plot_path="matchmake_balanced_teams.png",
-        export_path="matchmake_balanced_results.json",
+    hunt_results = hunt_analyzer.matchmake(hunt_spec)
+    hunt_analyzer.plot_matchmake_team_charts(
+        hunt_results,
+        features=['KDR', 'Win Rate', 'Headshot Pct', 'Extract Rate', 'Boss Damage Per Match'],
+        title_prefix="Hunt Showdown 1896 — Team Profiles",
+        save_path_stem="hunt_showdown_teams",
+        show=False,
     )
-
-    # Similar-objective example: group alike champions together
-    print("\n\n" + "=" * 80)
-    print("EXAMPLE 4: MATCHMAKER — SIMILAR PLAYSTYLE GROUPS")
-    print("=" * 80)
-
-    similar_pool = list(analyzer.data.keys())[:18]
-    similar_spec = MatchmakerSpec(
-        n_teams=6,
-        team_size=3,
-        entity_pool=similar_pool,
-        category_weights={'Category_1': 1.0, 'Category_2': 0.8},
-        objective='similar',
-        metric='cosine',
-        random_seed=7,
-    )
-    similar_results = analyzer.matchmake(similar_spec)
-    analyzer.export_matchmake_results(similar_results, "matchmake_similar_results.json")
+    hunt_analyzer.export_matchmake_results(hunt_results, "hunt_showdown_teams.json")
 
     # Final summary
     print(f"\n{'=' * 80}")
@@ -2531,10 +2595,10 @@ if __name__ == "__main__":
     print("3. ✓ Finding similar entities")
     print("4. ✓ Dendrogram visualization")
     print("5. ✓ Results export to JSON")
-    print("6. ✓ Matchmaker: balanced / similar / diverse team formation")
-    print("7. ✓ Weighted feature & category team building")
+    print("6. ✓ Matchmaker: Hunt Showdown 1896 balanced team formation")
+    print("7. ✓ Weighted combat stats (KDR, Win Rate, Headshot Pct)")
 
     print("\nGenerated Files:")
     print("- Dendrogram visualization")
     print("- Analysis results JSON")
-    print("- Matchmake team assignments & profile chart")
+    print("- Hunt Showdown team charts (by stat and by team) and JSON export")
