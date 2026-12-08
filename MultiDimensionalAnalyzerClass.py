@@ -3,7 +3,7 @@ import json
 import numpy as np
 from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
 from scipy.spatial.distance import pdist
-from typing import Dict, List, Tuple, Optional, Union
+from typing import Any, Dict, List, Set, Tuple, Optional, Union
 
 class MultiDimensionalAnalyzer:
     """
@@ -16,17 +16,41 @@ class MultiDimensionalAnalyzer:
     Can optionally divide features into categories for category-specific analysis
     """
 
-    def __init__(self, category_definitions: Optional[Dict[str, Union[Tuple[int, int], List[Tuple[int, int]]]]] = None):
+    def __init__(self, category_definitions: Optional[Dict[str, Any]] = None):
         """
         Args:
-            category_definitions: Optional dict mapping category name to either a single
-                (start_idx, end_idx) tuple or a list/tuple of such tuples (multiple ranges).
-                Examples:
-                    Single range:
-                        {'Offense': (0, 5)}     # Features 0-4 (5 features)
-                    Multiple ranges:
-                        {'Economy': [(0,5), (25,30)]}  # concatenate features 0-4 and 25-29
-                If None, all features are treated as a single category
+            category_definitions: Optional dict mapping a category name to one or more
+                column selectors.  A selector can be any of the following types, or a
+                *list* that mixes them freely:
+
+                * ``int``   – a single column position (0-based, after the name column).
+                              e.g. ``3`` selects only feature at index 3.
+                * ``str``   – a CSV header name.
+                              e.g. ``'Gold'`` selects the column whose header is "Gold".
+                * ``range`` – a Python range object.
+                              e.g. ``range(0, 5)`` selects features 0-4.
+                * ``tuple`` – ``(start, end)`` or ``(start, end, step)`` – behaves like
+                              ``range(*tuple)``, so any tuple size ≥ 2 is accepted.
+                              e.g. ``(0, 10, 2)`` selects every other feature 0,2,4,6,8.
+
+                Examples::
+
+                    # Single integer-range tuple (classic behaviour)
+                    {'Offense': (0, 5)}
+
+                    # Tuple with step
+                    {'EvenFeatures': (0, 20, 2)}
+
+                    # Header names
+                    {'Economy': ['Gold', 'Silver', 'Income']}
+
+                    # Mixed list: a range tuple + header names + single position
+                    {'Mixed': [(0, 5), 'Armor', 7, range(10, 15)]}
+
+                    # Multiple disjoint ranges (classic multiple-range behaviour)
+                    {'Economy': [(0, 5), (25, 30)]}
+
+                If None, categories are auto-inferred after loading data.
         """
         # Keep track of whether the caller passed None (didn't state categories)
         # vs passed an explicit value (even if empty dict). If caller passed
@@ -171,50 +195,110 @@ class MultiDimensionalAnalyzer:
 
         self._extract_category_vectors()
 
-    def _extract_category_vectors(self):
-        """Extract per-category vectors from full vectors"""
-        for category, ranges_def in self.category_definitions.items():
-            # Normalize ranges_def into a list of (start, end) tuples.
-            ranges = None
-            # If user provided a single pair (start,end) as a tuple of ints
-            if isinstance(ranges_def, (list, tuple)) and len(ranges_def) == 2 and isinstance(ranges_def[0], int):
-                ranges = [tuple(ranges_def)]
+    def _resolve_single_spec(self, spec: Any) -> List[int]:
+        """
+        Resolve one atomic selector to a list of 0-based feature indices.
+
+        Supported selector types
+        ------------------------
+        int           – single column index
+        str           – column header name (looked up in ``self.headers``)
+        range         – Python range object
+        tuple         – (start,) , (start, end) or (start, end, step) —
+                        passed to ``range(*spec)``, so any tuple size ≥ 1 works.
+        """
+        n = len(self.headers)
+
+        if isinstance(spec, int):
+            if spec < 0:
+                spec = n + spec
+            if not (0 <= spec < n):
+                raise ValueError(
+                    f"Column index {spec} is out of range for {n} features."
+                )
+            return [spec]
+
+        if isinstance(spec, str):
+            if spec not in self.headers:
+                raise ValueError(
+                    f"Header name '{spec}' not found. Available headers: {self.headers}"
+                )
+            return [self.headers.index(spec)]
+
+        if isinstance(spec, range):
+            indices = [i for i in spec if 0 <= i < n]
+            return indices
+
+        if isinstance(spec, tuple):
+            if len(spec) == 0:
+                return []
+            # Distinguish between a tuple-of-specs (e.g. list of mixed items passed
+            # as a tuple) and a range-like tuple of ints.
+            # We treat it as range-like if ALL elements are ints.
+            if all(isinstance(x, int) for x in spec):
+                r = range(*spec)
+                return [i for i in r if 0 <= i < n]
             else:
-                # Assume it's an iterable of (start,end) pairs
-                try:
-                    ranges = [tuple(r) for r in ranges_def]
-                except Exception:
-                    # Fallback: treat as single range if unable to iterate
-                    ranges = [tuple(ranges_def)]
+                # Treat each element as its own sub-spec (recursive)
+                result: List[int] = []
+                seen: Set[int] = set()
+                for sub in spec:
+                    for idx in self._resolve_single_spec(sub):
+                        if idx not in seen:
+                            seen.add(idx)
+                            result.append(idx)
+                return result
+
+        raise TypeError(
+            f"Unsupported category selector type {type(spec).__name__!r}: {spec!r}. "
+            "Use int, str, range, or tuple."
+        )
+
+    def _resolve_category_indices(self, definition: Any) -> List[int]:
+        """
+        Resolve an entire category definition (which may be a single spec or a
+        list/tuple of specs) to an ordered, deduplicated list of column indices.
+
+        Handles:
+          - single atomic spec (int / str / range / all-int tuple)
+          - list of atomic specs  (order preserved, duplicates removed)
+          - tuple that is itself a list of mixed specs (non-all-int tuple)
+        """
+        # A tuple of *all ints* is treated as a range spec, not as a list of specs.
+        def _is_range_tuple(v: Any) -> bool:
+            return isinstance(v, tuple) and bool(v) and all(isinstance(x, int) for x in v)
+
+        # Wrap bare scalars / range objects / all-int tuples in a list so we can
+        # iterate uniformly below.
+        if isinstance(definition, (int, str, range)) or _is_range_tuple(definition):
+            items = [definition]
+        elif isinstance(definition, (list, tuple)):
+            items = list(definition)
+        else:
+            items = [definition]
+
+        result: List[int] = []
+        seen: Set[int] = set()
+        for item in items:
+            for idx in self._resolve_single_spec(item):
+                if idx not in seen:
+                    seen.add(idx)
+                    result.append(idx)
+        return result
+
+    def _extract_category_vectors(self):
+        """Extract per-category vectors from full vectors using flexible column selectors."""
+        for category, definition in self.category_definitions.items():
+            indices = self._resolve_category_indices(definition)
 
             self.category_data[category] = {}
-
-            total_features = 0
             for name, full_vector in self.data.items():
-                # Concatenate sub-vectors from all ranges for this category
-                cat_pieces = []
-                for (start_idx, end_idx) in ranges:
-                    # Guard: clamp indices to vector length
-                    start_idx = max(0, int(start_idx))
-                    end_idx = min(len(full_vector), int(end_idx))
-                    if start_idx >= end_idx:
-                        # empty slice
-                        continue
-                    cat_pieces.extend(full_vector[start_idx:end_idx])
+                self.category_data[category][name] = [full_vector[i] for i in indices if i < len(full_vector)]
 
-                category_vector = cat_pieces
-                self.category_data[category][name] = category_vector
-
-            # Compute total features for logging (sum of each range length)
-            try:
-                total_features = sum(max(0, int(e) - int(s)) for s, e in ranges)
-            except Exception:
-                total_features = None
-
-            if total_features is not None:
-                print(f"  ✓ Extracted {category} vectors: {total_features} features (from {len(ranges)} range(s))")
-            else:
-                print(f"  ✓ Extracted {category} vectors from {len(ranges)} range(s)")
+            print(
+                f"  ✓ Extracted '{category}' vectors: {len(indices)} feature(s) "
+                f"→ indices {indices[:8]}{'...' if len(indices) > 8 else ''}"
+            )
 
     def normalize_all_data(self, method='minmax_symmetric'):
         """
