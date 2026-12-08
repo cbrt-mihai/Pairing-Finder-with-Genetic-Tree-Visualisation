@@ -1,0 +1,152 @@
+{
+  "teams": {
+    "team_1": [
+      "Henrietta \"Pale\" Winslow",
+      "Silas \"Gravedigger\" Marsh",
+      "Hattie \"Bell\" Sullivan",
+      "Lottie \"Moth\" Prescott",
+      "Isadora \"Ember\" Leclair"
+    ],
+    "team_2": [
+      "Clara \"Veil\" Montrose",
+      "Ezekiel \"Gallows\" Thorne",
+      "Winifred \"Latch\" Dunbar",
+      "Barnaby \"Grit\" Tolliver",
+      "Pearl \"Swamp\" Duval"
+    ],
+    "team_3": [
+      "Amos \"Ledger\" Finch",
+      "Effie \"Sage\" Rowland",
+      "Etta \"Lantern\" Croft",
+      "Opal \"Thorn\" Beauregard",
+      "Jedediah \"Ironbark\" Boone"
+    ],
+    "team_4": [
+      "Cordelia \"Widow\" Hayes",
+      "Thaddeus \"Smoke\" Whitlock",
+      "Darius \"Crow\" Whitfield",
+      "Levi \"Stampede\" Cartwright",
+      "Cyrus \"Longshot\" Vance"
+    ],
+    "team_5": [
+      "Obadiah \"Butcher\" Kane",
+      "Augustus \"Revenant\" Shaw",
+      "Nora \"Quill\" Ashford",
+      "Gideon \"Flint\" Mercer",
+      "Horace \"Anvil\" Pemberton"
+    ],
+    "team_6": [
+      "Rufus \"Hound\" Caldwell",
+      "Mabel \"Root\" Calloway",
+      "Florence \"Mire\" Blackwood",
+      "Virgil \"Rust\" Holloway",
+      "Wesley \"Coyote\" Drummond"
+    ]
+  },
+  "team_sizes": [
+    5,
+    5,
+    5,
+    5,
+    5,
+    5
+  ],
+  "objective": "balanced",
+  "objective_score": 0.1424390479687596,
+  "metric": "euclidean",
+  "feature_weights": {
+    "KDR": 0.10101010101010101,
+    "Win Rate": 0.07575757575757576,
+    "Extract Rate": 0.01515151515151515,
+    "Headshot Pct": 0.050505050505050504,
+    "Avg Damage Dealt": 0.050505050505050504,
+    "Avg Damage Taken": 0.050505050505050504,
+    "Boss Damage Per Match": 0.050505050505050504,
+    "PvP Kills Per Match": 0.050505050505050504,
+    "Deaths Per Match": 0.050505050505050504,
+    "Accuracy Pct": 0.050505050505050504,
+    "Hours Played": 0.050505050505050504,
+    "Hunter Level": 0.050505050505050504,
+    "Prestige": 0.050505050505050504,
+    "Assists Per Match": 0.050505050505050504,
+    "Revives Per Match": 0.050505050505050504,
+    "Trap Kills Per Match": 0.050505050505050504,
+    "Avg Time Alive Min": 0.050505050505050504,
+    "Consumables Per Match": 0.050505050505050504,
+    "Tool Pings Per Match": 0.050505050505050504
+  },
+  "team_stats": {
+    "team_1": {
+      "members": [
+        "Henrietta \"Pale\" Winslow",
+        "Silas \"Gravedigger\" Marsh",
+        "Hattie \"Bell\" Sullivan",
+        "Lottie \"Moth\" Prescott",
+        "Isadora \"Ember\" Leclair"
+      ],
+      "size": 5,
+      "strength": 0.3788440099331424,
+      "internal_cohesion": 0.3253358433101412
+    },
+    "team_2": {
+      "members": [
+        "Clara \"Veil\" Montrose",
+        "Ezekiel \"Gallows\" Thorne",
+        "Winifred \"Latch\" Dunbar",
+        "Barnaby \"Grit\" Tolliver",
+        "Pearl \"Swamp\" Duval"
+      ],
+      "size": 5,
+      "strength": 0.38708396624765984,
+      "internal_cohesion": 0.32081452065352173
+    },
+    "team_3": {
+      "members": [
+        "Amos \"Ledger\" Finch",
+        "Effie \"Sage\" Rowland",
+        "Etta \"Lantern\" Croft",
+        "Opal \"Thorn\" Beauregard",
+        "Jedediah \"Ironbark\" Boone"
+      ],
+      "size": 5,
+      "strength": 0.3958987323948137,
+      "internal_cohesion": 0.33950066303701193
+    },
+    "team_4": {
+      "members": [
+        "Cordelia \"Widow\" Hayes",
+        "Thaddeus \"Smoke\" Whitlock",
+        "Darius \"Crow\" Whitfield",
+        "Levi \"Stampede\" Cartwright",
+        "Cyrus \"Longshot\" Vance"
+      ],
+      "size": 5,
+      "strength": 0.5915909479128727,
+      "internal_cohesion": 0.3321615444982847
+    },
+    "team_5": {
+      "members": [
+        "Obadiah \"Butcher\" Kane",
+        "Augustus \"Revenant\" Shaw",
+        "Nora \"Quill\" Ashford",
+        "Gideon \"Flint\" Mercer",
+        "Horace \"Anvil\" Pemberton"
+      ],
+      "size": 5,
+      "strength": 0.5452389929405633,
+      "internal_cohesion": 0.25588424922965103
+    },
+    "team_6": {
+      "members": [
+        "Rufus \"Hound\" Caldwell",
+        "Mabel \"Root\" Calloway",
+        "Florence \"Mire\" Blackwood",
+        "Virgil \"Rust\" Holloway",
+        "Wesley \"Coyote\" Drummond"
+      ],
+      "size": 5,
+      "strength": 0.39788342842434554,
+      "internal_cohesion": 0.3743594214599181
+    }
+  }
+}
