@@ -1,0 +1,412 @@
+"""
+matchmaker_example.py
+=====================
+End-to-end matchmaking examples across four games:
+
+  1. hunt      — Hunt: Showdown 1896, real player CSV, balanced duos & trios
+  2. lol_champ — League of Legends, champion-stats CSV, diverse 5v5 draft teams
+  3. lol_player— League of Legends, mock player-stats CSV, balanced lobbies
+  4. overwatch — Overwatch 2, mock player-stats CSV, balanced 5v5 lobbies
+
+Change the EXAMPLE variable below to run a different example.
+"""
+
+from MultiDimensionalAnalyzerClass import MultiDimensionalAnalyzer
+from MatchmakerClass import Matchmaker, MatchmakerSpec
+
+# ---------------------------------------------------------------------------
+# ► SET THIS to choose which example to run:
+#   'hunt'       — Hunt: Showdown 1896 (real CSV data)
+#   'lol_champ'  — League of Legends champion stats (real CSV data)
+#   'lol_player' — League of Legends player stats (mock CSV data)
+#   'overwatch'  — Overwatch 2 player stats (mock CSV data)
+# ---------------------------------------------------------------------------
+EXAMPLE = 'hunt'
+
+VALID_EXAMPLES = ('hunt', 'lol_champ', 'lol_player', 'overwatch')
+if EXAMPLE not in VALID_EXAMPLES:
+    raise ValueError(
+        f"Unknown EXAMPLE '{EXAMPLE}'. Choose one of: {VALID_EXAMPLES}"
+    )
+
+# ============================================================================
+# HUNT: SHOWDOWN 1896
+# ============================================================================
+
+if EXAMPLE == 'hunt':
+    print("\n" + "=" * 80)
+    print("HUNT: SHOWDOWN 1896 — MATCHMAKING")
+    print("=" * 80)
+
+    hunt_analyzer = MultiDimensionalAnalyzer()
+    hunt_analyzer.load_data_from_csv("hunt_showdown_1896_players.csv")
+    hunt_analyzer.normalize_all_data(method='minmax_positive')
+    hunt_mm = Matchmaker(hunt_analyzer)
+
+    # ── Hunt A: 15 balanced duos ───────────────────────────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT A — 15 Balanced duos (2-player teams)")
+    print("-" * 80)
+
+    hunt_spec_duos = MatchmakerSpec(
+        n_teams=15,
+        team_size=2,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'KDR':                  3.0,
+            'Win Rate':             2.5,
+            'Avg Damage Dealt':     2.0,
+            'Headshot Pct':         1.5,
+            'PvP Kills Per Match':  1.5,
+            'Accuracy Pct':         1.0,
+            'Deaths Per Match':     1.0,
+            'Extract Rate':         0.8,
+        },
+        random_seed=42,
+        refine_swaps=3000,
+    )
+    hunt_results_duos = hunt_mm.matchmake(hunt_spec_duos)
+    hunt_mm.plot_team_charts(
+        hunt_results_duos,
+        features=['KDR', 'Win Rate', 'Avg Damage Dealt', 'Headshot Pct',
+                  'PvP Kills Per Match', 'Accuracy Pct'],
+        title_prefix="Hunt: Showdown – Balanced Duos",
+        save_path_stem="hunt_balanced_duos",
+        show=False,
+    )
+    hunt_mm.export_results(hunt_results_duos, "hunt_balanced_duos.json")
+
+    # ── Hunt B: 10 balanced trios ──────────────────────────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT B — 10 Balanced trios (3-player teams)")
+    print("-" * 80)
+
+    hunt_spec_trios = MatchmakerSpec(
+        n_teams=10,
+        team_size=3,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'KDR':                  3.0,
+            'Win Rate':             2.5,
+            'Avg Damage Dealt':     2.0,
+            'Headshot Pct':         1.5,
+            'PvP Kills Per Match':  1.5,
+            'Accuracy Pct':         1.0,
+            'Revives Per Match':    1.0,
+            'Assists Per Match':    0.8,
+        },
+        random_seed=7,
+        refine_swaps=3000,
+    )
+    hunt_results_trios = hunt_mm.matchmake(hunt_spec_trios)
+    hunt_mm.plot_team_charts(
+        hunt_results_trios,
+        features=['KDR', 'Win Rate', 'Avg Damage Dealt',
+                  'Revives Per Match', 'Assists Per Match', 'Accuracy Pct'],
+        title_prefix="Hunt: Showdown – Balanced Trios",
+        save_path_stem="hunt_balanced_trios",
+        show=False,
+    )
+    hunt_mm.export_results(hunt_results_trios, "hunt_balanced_trios.json")
+
+    # ── Hunt C: 10 diverse trios ───────────────────────────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT C — 10 Diverse trios (each team spans the skill spectrum)")
+    print("-" * 80)
+
+    hunt_spec_diverse = MatchmakerSpec(
+        n_teams=10,
+        team_size=3,
+        objective='diverse',
+        metric='euclidean',
+        feature_weights={
+            'KDR':          3.0,
+            'Win Rate':     2.5,
+            'Hours Played': 1.5,
+            'Hunter Level': 1.0,
+            'Prestige':     0.8,
+        },
+        random_seed=99,
+        refine_swaps=3000,
+    )
+    hunt_results_diverse = hunt_mm.matchmake(hunt_spec_diverse)
+    hunt_mm.export_results(hunt_results_diverse, "hunt_diverse_trios.json")
+
+    print("\n" + "=" * 80)
+    print("HUNT EXAMPLE COMPLETE")
+    print("=" * 80)
+    print("Generated files:")
+    print("  hunt_balanced_duos_by_stat.png / _by_team.png")
+    print("  hunt_balanced_duos.json")
+    print("  hunt_balanced_trios_by_stat.png / _by_team.png")
+    print("  hunt_balanced_trios.json")
+    print("  hunt_diverse_trios.json")
+
+# ============================================================================
+# LEAGUE OF LEGENDS — CHAMPION STATS (CSV)
+# ============================================================================
+
+elif EXAMPLE == 'lol_champ':
+    print("\n" + "=" * 80)
+    print("LEAGUE OF LEGENDS — CHAMPION STATS MATCHMAKING")
+    print("=" * 80)
+
+    lol_champ_analyzer = MultiDimensionalAnalyzer()
+    lol_champ_analyzer.load_data_from_csv("patch_16.7.1_champStats.csv")
+    lol_champ_analyzer.normalize_all_data(method='minmax_positive')
+    lol_champ_mm = Matchmaker(lol_champ_analyzer)
+
+    all_champs = list(lol_champ_analyzer.normalized_data.keys())
+    pool_size  = (len(all_champs) // 5) * 5
+    n_teams    = pool_size // 5
+    champ_pool = all_champs[:pool_size]
+    feat1, feat2, feat3, feat4 = lol_champ_analyzer.headers[:4]
+
+    # ── LoL Champ A: diverse draft teams ──────────────────────────────────
+    print("\n" + "-" * 80)
+    print(f"LOL CHAMP A — {n_teams} Diverse teams of 5 (archetype variety per team)")
+    print("-" * 80)
+
+    lol_spec_diverse = MatchmakerSpec(
+        n_teams=n_teams,
+        team_size=5,
+        objective='diverse',
+        metric='euclidean',
+        entity_pool=champ_pool,
+        feature_weights={
+            feat1: 2.0,
+            feat2: 1.5,
+            feat3: 1.0,
+            feat4: 0.5,
+        },
+        random_seed=42,
+        refine_swaps=2000,
+    )
+    lol_results_diverse = lol_champ_mm.matchmake(lol_spec_diverse)
+    lol_champ_mm.plot_team_charts(
+        lol_results_diverse,
+        features=[feat1, feat2, feat3, feat4],
+        title_prefix="LoL Champion Stats – Diverse Draft Teams",
+        save_path_stem="lol_champ_diverse_teams",
+        show=False,
+    )
+    lol_champ_mm.export_results(lol_results_diverse, "lol_champ_diverse_teams.json")
+
+    # ── LoL Champ B: balanced power teams ─────────────────────────────────
+    print("\n" + "-" * 80)
+    print(f"LOL CHAMP B — {n_teams} Balanced teams of 5 (even overall power)")
+    print("-" * 80)
+
+    lol_spec_balanced = MatchmakerSpec(
+        n_teams=n_teams,
+        team_size=5,
+        objective='balanced',
+        metric='euclidean',
+        entity_pool=champ_pool,
+        random_seed=7,
+        refine_swaps=2000,
+    )
+    lol_results_balanced = lol_champ_mm.matchmake(lol_spec_balanced)
+    lol_champ_mm.export_results(lol_results_balanced, "lol_champ_balanced_teams.json")
+
+    print("\n" + "=" * 80)
+    print("LOL CHAMPION EXAMPLE COMPLETE")
+    print("=" * 80)
+    print("Generated files:")
+    print("  lol_champ_diverse_teams_by_stat.png / _by_team.png")
+    print("  lol_champ_diverse_teams.json")
+    print("  lol_champ_balanced_teams.json")
+
+# ============================================================================
+# LEAGUE OF LEGENDS — PLAYER STATS (mock CSV)
+# ============================================================================
+
+elif EXAMPLE == 'lol_player':
+    print("\n" + "=" * 80)
+    print("LEAGUE OF LEGENDS — PLAYER STATS MATCHMAKING")
+    print("=" * 80)
+
+    lol_player_analyzer = MultiDimensionalAnalyzer()
+    lol_player_analyzer.load_data_from_csv("mock/lol_player_stats.csv")
+    lol_player_analyzer.normalize_all_data(method='minmax_positive')
+    lol_player_mm = Matchmaker(lol_player_analyzer)
+
+    all_lol_players = list(lol_player_analyzer.normalized_data.keys())
+
+    # ── LoL Player A: 2 balanced 5v5 teams from one 10-player lobby ───────
+    print("\n" + "-" * 80)
+    print("LOL PLAYER A — 2 Balanced 5-player teams (10-player lobby)")
+    print("-" * 80)
+
+    lol_player_spec_balanced = MatchmakerSpec(
+        n_teams=2,
+        team_size=5,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'MMR':          4.0,
+            'Win Rate':     3.0,
+            'KDA':          2.0,
+            'CS per Min':   1.5,
+            'Rank Tier':    2.5,
+            'Games Played': 0.5,
+        },
+        random_seed=42,
+        refine_swaps=2000,
+        entity_pool=all_lol_players[:10],
+    )
+    lol_player_results_balanced = lol_player_mm.matchmake(lol_player_spec_balanced)
+    lol_player_mm.plot_team_charts(
+        lol_player_results_balanced,
+        features=['MMR', 'Win Rate', 'KDA', 'CS per Min',
+                  'Vision Score per Game', 'Rank Tier'],
+        title_prefix="LoL Player Stats – Balanced Teams",
+        save_path_stem="lol_player_balanced_teams",
+        show=False,
+    )
+    lol_player_mm.export_results(lol_player_results_balanced, "lol_player_balanced_teams.json")
+
+    # ── LoL Player B: 4 balanced 5v5 teams from full 20-player pool ───────
+    print("\n" + "-" * 80)
+    print("LOL PLAYER B — 4 Balanced 5-player teams (full 20-player pool)")
+    print("-" * 80)
+
+    lol_player_spec_full = MatchmakerSpec(
+        n_teams=4,
+        team_size=5,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'MMR':        4.0,
+            'Win Rate':   3.0,
+            'KDA':        2.0,
+            'CS per Min': 1.5,
+            'Rank Tier':  2.5,
+        },
+        random_seed=7,
+        refine_swaps=3000,
+    )
+    lol_player_results_full = lol_player_mm.matchmake(lol_player_spec_full)
+    lol_player_mm.export_results(lol_player_results_full, "lol_player_balanced_teams_full.json")
+
+    print("\n" + "=" * 80)
+    print("LOL PLAYER EXAMPLE COMPLETE")
+    print("=" * 80)
+    print("Generated files:")
+    print("  lol_player_balanced_teams_by_stat.png / _by_team.png")
+    print("  lol_player_balanced_teams.json")
+    print("  lol_player_balanced_teams_full.json")
+
+# ============================================================================
+# OVERWATCH 2 — PLAYER STATS (mock CSV)
+# ============================================================================
+
+elif EXAMPLE == 'overwatch':
+    print("\n" + "=" * 80)
+    print("OVERWATCH 2 — PLAYER STATS MATCHMAKING")
+    print("=" * 80)
+
+    ow_analyzer = MultiDimensionalAnalyzer()
+    ow_analyzer.load_data_from_csv("mock/overwatch2_player_stats.csv")
+    ow_analyzer.normalize_all_data(method='minmax_positive')
+    ow_mm = Matchmaker(ow_analyzer)
+
+    all_ow_players = list(ow_analyzer.normalized_data.keys())
+
+    # ── OW A: 2 balanced 5v5 teams (10-player lobby) ──────────────────────
+    print("\n" + "-" * 80)
+    print("OW A — 2 Balanced 5v5 teams (SR-balanced, 10-player lobby)")
+    print("-" * 80)
+
+    ow_spec_balanced = MatchmakerSpec(
+        n_teams=2,
+        team_size=5,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'SR':                5.0,
+            'Win Rate':          3.0,
+            'Elims per 10':      1.5,
+            'Deaths per 10':     1.5,
+            'Consistency Score': 2.0,
+        },
+        random_seed=42,
+        refine_swaps=2000,
+        entity_pool=all_ow_players[:10],
+    )
+    ow_results_balanced = ow_mm.matchmake(ow_spec_balanced)
+    ow_mm.plot_team_charts(
+        ow_results_balanced,
+        features=['SR', 'Win Rate', 'Elims per 10', 'Deaths per 10',
+                  'Healing per 10', 'Consistency Score'],
+        title_prefix="Overwatch 2 – Balanced 5v5 Teams",
+        save_path_stem="ow_balanced_teams",
+        show=False,
+    )
+    ow_mm.export_results(ow_results_balanced, "ow_balanced_teams.json")
+
+    # ── OW B: 4 balanced 5v5 teams (full 20-player pool) ──────────────────
+    print("\n" + "-" * 80)
+    print("OW B — 4 Balanced 5v5 teams (full 20-player pool)")
+    print("-" * 80)
+
+    ow_spec_full = MatchmakerSpec(
+        n_teams=4,
+        team_size=5,
+        objective='balanced',
+        metric='euclidean',
+        feature_weights={
+            'SR':                5.0,
+            'Win Rate':          3.0,
+            'Elims per 10':      1.5,
+            'Deaths per 10':     1.5,
+            'Consistency Score': 2.0,
+        },
+        random_seed=7,
+        refine_swaps=3000,
+    )
+    ow_results_full = ow_mm.matchmake(ow_spec_full)
+    ow_mm.plot_team_charts(
+        ow_results_full,
+        features=['SR', 'Win Rate', 'Elims per 10', 'Deaths per 10',
+                  'Healing per 10', 'Damage per 10', 'Consistency Score'],
+        title_prefix="Overwatch 2 – Full Pool Balanced Teams",
+        save_path_stem="ow_full_balanced_teams",
+        show=False,
+    )
+    ow_mm.export_results(ow_results_full, "ow_full_balanced_teams.json")
+
+    # ── OW C: 4 diverse 5v5 teams (complementary role coverage) ──────────
+    print("\n" + "-" * 80)
+    print("OW C — 4 Diverse 5v5 teams (complementary role profiles)")
+    print("-" * 80)
+
+    ow_spec_diverse = MatchmakerSpec(
+        n_teams=4,
+        team_size=5,
+        objective='diverse',
+        metric='euclidean',
+        feature_weights={
+            'Tank Proficiency':    3.0,
+            'Damage Proficiency':  3.0,
+            'Support Proficiency': 3.0,
+            'SR':                  1.5,
+            'Win Rate':            1.0,
+        },
+        random_seed=99,
+        refine_swaps=3000,
+    )
+    ow_results_diverse = ow_mm.matchmake(ow_spec_diverse)
+    ow_mm.export_results(ow_results_diverse, "ow_diverse_teams.json")
+
+    print("\n" + "=" * 80)
+    print("OVERWATCH EXAMPLE COMPLETE")
+    print("=" * 80)
+    print("Generated files:")
+    print("  ow_balanced_teams_by_stat.png / _by_team.png")
+    print("  ow_balanced_teams.json")
+    print("  ow_full_balanced_teams_by_stat.png / _by_team.png")
+    print("  ow_full_balanced_teams.json")
+    print("  ow_diverse_teams.json")

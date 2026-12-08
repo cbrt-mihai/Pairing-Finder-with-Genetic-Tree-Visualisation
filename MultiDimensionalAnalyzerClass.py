@@ -89,6 +89,62 @@ class MultiDimensionalAnalyzer:
 
         return data, headers
 
+    def load_data_from_dict(self, data: Dict[str, List[float]], headers: List[str]):
+        """
+        Load entity data directly from a dictionary instead of a CSV file.
+
+        Args:
+            data: Mapping of entity name -> list of numeric feature values.
+                  All lists must have the same length as *headers*.
+            headers: List of feature/column names (must not include the entity
+                     name column).
+
+        Example::
+
+            analyzer.load_data_from_dict(
+                data={
+                    'Alice': [1200, 0.58, 42],
+                    'Bob':   [980,  0.47, 38],
+                },
+                headers=['MMR', 'Win Rate', 'Rank'],
+            )
+        """
+        if not headers:
+            raise ValueError("headers must be a non-empty list of feature names.")
+        if not data:
+            raise ValueError("data must be a non-empty dict of entity -> feature list.")
+
+        n = len(headers)
+        clean_data: Dict[str, List[float]] = {}
+        for name, vector in data.items():
+            if len(vector) != n:
+                raise ValueError(
+                    f"Entity '{name}' has {len(vector)} features but {n} headers were provided."
+                )
+            try:
+                clean_data[name.strip()] = [float(v) for v in vector]
+            except (TypeError, ValueError) as exc:
+                print(f"Warning: Skipping '{name}' – could not convert values: {exc}")
+
+        self.data = clean_data
+        self.headers = list(headers)
+
+        print(f"✓ Loaded {len(clean_data)} entities with {len(headers)} features")
+
+        if self._categories_arg_was_none:
+            total_features = len(self.headers)
+            if total_features <= 3:
+                num = 1
+            else:
+                num = min(12, max(2, total_features // 5))
+            print(f"  No category definitions provided -> auto-inferring {num} categories")
+            self.auto_detect_categories(num_categories=num)
+        elif self.has_categories:
+            print(f"  Categories: {list(self.category_definitions.keys())}")
+            self._extract_category_vectors()
+        else:
+            print(f"  No categories defined - treating all features as one group")
+
     def auto_detect_categories(self, num_categories: int = 3):
         """
         Automatically divide features into equal-sized categories
