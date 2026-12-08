@@ -1,11 +1,9 @@
-import numpy as np
 import csv
 import json
+import numpy as np
 from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
-from scipy.spatial.distance import pdist, squareform
-import matplotlib.pyplot as plt
+from scipy.spatial.distance import pdist
 from typing import Dict, List, Tuple, Optional, Union
-
 
 class MultiDimensionalAnalyzer:
     """
@@ -504,14 +502,30 @@ class MultiDimensionalAnalyzer:
             elif metric == 'euclidean':
                 score = float(np.linalg.norm(target_vector - vec))
                 scores.append((name, score))
+            elif metric == 'partwise':
+                score = 0.0
+                for i, feat in enumerate(self.headers):
+                    a_val = float(target_vector[i])
+                    b_val = float(vec[i])
+                    diff = abs(a_val - b_val)
+                    score += diff
+                scores.append((name, float(score)))
             else:
-                raise ValueError(f"Unsupported metric '{metric}'. Use 'cosine' or 'euclidean'.")
+                raise ValueError(f"Unsupported metric '{metric}'. Use 'cosine', 'euclidean' or 'partwise'.")
 
-        # cosine: higher is better; euclidean: lower is better
+        # cosine: higher is better;
+        # euclidean & partwise: lower is better;
         reverse = (metric == 'cosine')
         scores.sort(key=lambda x: x[1], reverse=reverse)
 
-        label = "most similar" if metric == 'cosine' else "closest (by distance)"
+        if metric == 'cosine':
+            label = "most similar"
+        elif metric == 'euclidean':
+            label = "closest (by distance)"
+        elif metric == 'partwise':
+            label = "closest (by partwise difference)"
+        else:
+            label = "unknown"
         print(f"\n  Top {top_n} {label}:")
         for i, (name, score) in enumerate(scores[:top_n], 1):
             print(f"    {i}. {name}: {score:.4f}")
@@ -564,8 +578,8 @@ class MultiDimensionalAnalyzer:
           - category_scores: per-category scores (if categories defined)
           - neighbor_rank: rank of b among a's neighbors by the chosen metric
         """
-        if metric not in ('cosine', 'euclidean'):
-            raise ValueError(f"metric must be 'cosine' or 'euclidean', got '{metric}'")
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
 
         # Validate existence
         if a not in self.normalized_data:
@@ -585,8 +599,20 @@ class MultiDimensionalAnalyzer:
                 overall_score = float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
             else:
                 overall_score = 0.0
-        else:  # euclidean
+
+        elif metric == 'euclidean':
             overall_score = float(np.linalg.norm(vec_a - vec_b))
+
+        elif metric == 'partwise' :
+            overall_score = 0.0
+            for i, feat in enumerate(self.headers):
+                a_val = float(vec_a[i])
+                b_val = float(vec_b[i])
+                diff = abs(a_val - b_val)
+                overall_score += diff
+
+        else:
+            raise ValueError(f"Unsupported metric '{metric}'. Use 'cosine', 'euclidean' or 'partwise'.")
 
         # Euclidean distance always reported for reference
         euclidean = float(np.linalg.norm(vec_a - vec_b))
@@ -616,9 +642,13 @@ class MultiDimensionalAnalyzer:
             else:
                 for i, feat in enumerate(self.headers):
                     per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), 0.0))
-        else:  # euclidean: contribution of each feature is its squared difference
+        elif metric == 'euclidean':  # euclidean: contribution of each feature is its squared difference
             for i, feat in enumerate(self.headers):
                 contrib = (vec_a[i] - vec_b[i]) ** 2  # positive; larger = more distance
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+        elif metric == 'partwise':
+            for i, feat in enumerate(self.headers):
+                contrib = abs(vec_a[i] - vec_b[i])
                 per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
 
         per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
@@ -649,18 +679,31 @@ class MultiDimensionalAnalyzer:
             if metric == 'cosine':
                 nv = np.linalg.norm(v)
                 s = float(np.dot(vec_a, v) / (norm_a * nv)) if norm_a > 0 and nv > 0 else 0.0
+            elif metric == 'euclidean':
+                s = float(np.linalg.norm(vec_a - v))
+            elif metric == 'partwise':
+                s = float(sum(abs(vec_a[i] - v[i]) for i in range(len(vec_a))))
             else:
                 s = float(np.linalg.norm(vec_a - v))
             sims.append((name, s))
 
-        # cosine: higher is better; euclidean: lower is better
+        # cosine: higher is better; euclidean & partwise: lower is better
         sims.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
         rank = next((i for i, (name, _) in enumerate(sims, start=1) if name == b), None)
 
         # Human-friendly explanation
-        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance'
-        better_label = 'higher' if metric == 'cosine' else 'lower'
-        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference (contribution to distance)'
+        if metric == 'cosine':
+            score_label = 'cosine similarity'
+            better_label = 'higher'
+            contrib_label = 'contribution to cosine'
+        elif metric == 'euclidean':
+            score_label = 'euclidean distance'
+            better_label = 'lower'
+            contrib_label = 'squared difference (contribution to distance)'
+        else:  # partwise
+            score_label = 'partwise distance'
+            better_label = 'lower'
+            contrib_label = 'partwise difference (contribution to distance)'
 
         lines = [
             f"Comparing '{a}' ⇄ '{b}' (metric: {metric}):",
@@ -731,8 +774,8 @@ class MultiDimensionalAnalyzer:
           - category_scores: per-category scores (if categories defined)
           - neighbor_rank: rank of entity among ALL entities relative to the group centroid
         """
-        if metric not in ('cosine', 'euclidean'):
-            raise ValueError(f"metric must be 'cosine' or 'euclidean', got '{metric}'")
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
         if entity_name not in self.normalized_data:
             raise ValueError(f"Entity '{entity_name}' not found in normalized data")
 
@@ -757,8 +800,15 @@ class MultiDimensionalAnalyzer:
         if metric == 'cosine':
             overall_score = float(np.dot(vec_entity, centroid) / (norm_e * norm_c)) \
                 if norm_e > 0 and norm_c > 0 else 0.0
-        else:
+        elif metric == 'euclidean':
             overall_score = float(np.linalg.norm(vec_entity - centroid))
+        elif metric == 'partwise':
+            overall_score = 0.0
+            for i, feat in enumerate(self.headers):
+                a_val = float(vec_entity[i])
+                b_val = float(centroid[i])
+                diff = abs(a_val - b_val)
+                overall_score += diff
 
         euclidean = float(np.linalg.norm(vec_entity - centroid))
 
@@ -783,9 +833,13 @@ class MultiDimensionalAnalyzer:
             for i, feat in enumerate(self.headers):
                 contrib = (vec_entity[i] * centroid[i]) / denom
                 per_feature_contribs.append((feat, float(vec_entity[i]), float(centroid[i]), float(contrib)))
-        else:
+        elif metric == 'euclidean':
             for i, feat in enumerate(self.headers):
                 contrib = (vec_entity[i] - centroid[i]) ** 2
+                per_feature_contribs.append((feat, float(vec_entity[i]), float(centroid[i]), float(contrib)))
+        elif metric == 'partwise':
+            for i, feat in enumerate(self.headers):
+                contrib = abs(vec_entity[i] - centroid[i])
                 per_feature_contribs.append((feat, float(vec_entity[i]), float(centroid[i]), float(contrib)))
 
         per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
@@ -809,8 +863,16 @@ class MultiDimensionalAnalyzer:
                     na, nc = np.linalg.norm(va), np.linalg.norm(cat_centroid)
                     cat_score = float(np.dot(va, cat_centroid) / (na * nc)) \
                         if na > 0 and nc > 0 else 0.0
-                else:
+                elif metric == 'euclidean':
                     cat_score = float(np.linalg.norm(va - cat_centroid))
+                elif metric == 'partwise':
+                    cat_score = 0.0
+                    for i, feat in enumerate(self.headers):
+                        a_val = float(va[i])
+                        b_val = float(cat_centroid[i])
+                        diff = abs(a_val - b_val)
+                        cat_score += diff
+
                 category_scores[cat] = cat_score
 
         # Neighbor rank: rank of the entity vs ALL other entities relative to the centroid
@@ -820,17 +882,24 @@ class MultiDimensionalAnalyzer:
             nv = np.linalg.norm(v)
             if metric == 'cosine':
                 s = float(np.dot(centroid, v) / (norm_c * nv)) if norm_c > 0 and nv > 0 else 0.0
-            else:
+            elif metric == 'euclidean':
                 s = float(np.linalg.norm(centroid - v))
+            elif metric == 'partwise':
+                s = 0.0
+                for i, feat in enumerate(self.headers):
+                    a_val = float(centroid[i])
+                    b_val = float(vec[i])
+                    diff = abs(a_val - b_val)
+                    s += diff
             sims.append((name, s))
 
         sims.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
         rank = next((i for i, (name, _) in enumerate(sims, start=1) if name == entity_name), None)
 
         # Human-friendly output
-        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance'
-        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference'
-        better_label = 'higher' if metric == 'cosine' else 'lower'
+        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance' if metric == 'euclidean' else 'partwise distance'
+        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference' if metric == 'euclidean' else 'partwise distance'
+        better_label = 'higher' if metric == 'cosine' else 'lower' if metric == 'euclidean' else 'smaller'
 
         lines = [
             f"\nComparing '{entity_name}' ⇄ group of {len(group_for_centroid)}"
@@ -899,8 +968,8 @@ class MultiDimensionalAnalyzer:
           - top_contribs: top N features by contribution to score
           - category_scores: per-category scores (if categories defined)
         """
-        if metric not in ('cosine', 'euclidean'):
-            raise ValueError(f"metric must be 'cosine' or 'euclidean', got '{metric}'")
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
 
         missing_a = [m for m in group_a if m not in self.normalized_data]
         if missing_a:
@@ -927,8 +996,10 @@ class MultiDimensionalAnalyzer:
         if metric == 'cosine':
             overall_score = float(np.dot(centroid_a, centroid_b) / (norm_a * norm_b)) \
                 if norm_a > 0 and norm_b > 0 else 0.0
-        else:
+        elif metric == 'euclidean':
             overall_score = float(np.linalg.norm(centroid_a - centroid_b))
+        else:  # partwise
+            overall_score = float(sum(abs(centroid_a[i] - centroid_b[i]) for i in range(len(centroid_a))))
 
         euclidean = float(np.linalg.norm(centroid_a - centroid_b))
 
@@ -953,9 +1024,13 @@ class MultiDimensionalAnalyzer:
             for i, feat in enumerate(self.headers):
                 contrib = (centroid_a[i] * centroid_b[i]) / denom
                 per_feature_contribs.append((feat, float(centroid_a[i]), float(centroid_b[i]), float(contrib)))
-        else:
+        elif metric == 'euclidean':
             for i, feat in enumerate(self.headers):
                 contrib = (centroid_a[i] - centroid_b[i]) ** 2
+                per_feature_contribs.append((feat, float(centroid_a[i]), float(centroid_b[i]), float(contrib)))
+        else:  # partwise
+            for i, feat in enumerate(self.headers):
+                contrib = abs(centroid_a[i] - centroid_b[i])
                 per_feature_contribs.append((feat, float(centroid_a[i]), float(centroid_b[i]), float(contrib)))
 
         per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
@@ -976,13 +1051,23 @@ class MultiDimensionalAnalyzer:
                     na, nb = np.linalg.norm(cat_centroid_a), np.linalg.norm(cat_centroid_b)
                     cat_score = float(np.dot(cat_centroid_a, cat_centroid_b) / (na * nb)) \
                         if na > 0 and nb > 0 else 0.0
-                else:
+                elif metric == 'euclidean':
                     cat_score = float(np.linalg.norm(cat_centroid_a - cat_centroid_b))
+                else:  # partwise
+                    cat_score = float(sum(abs(cat_centroid_a[i] - cat_centroid_b[i])
+                                         for i in range(len(cat_centroid_a))))
                 category_scores[cat] = cat_score
 
         # Human-friendly output
-        score_label = 'cosine similarity' if metric == 'cosine' else 'euclidean distance'
-        contrib_label = 'contribution to cosine' if metric == 'cosine' else 'squared difference'
+        if metric == 'cosine':
+            score_label = 'cosine similarity'
+            contrib_label = 'contribution to cosine'
+        elif metric == 'euclidean':
+            score_label = 'euclidean distance'
+            contrib_label = 'squared difference'
+        else:  # partwise
+            score_label = 'partwise distance'
+            contrib_label = 'partwise difference'
 
         lines = [
             f"\nComparing group A ({', '.join(group_a)}) ⇄ group B ({', '.join(group_b)}) [metric: {metric}]:",
@@ -1228,297 +1313,77 @@ class MultiDimensionalAnalyzer:
 
         return matching_pairs / total_pairs if total_pairs > 0 else 0
 
-    def _generate_distinct_colors(self, n: int) -> List[str]:
-        """
-        Generate n maximally distinct colors using golden-ratio HSV spacing.
+    def feature_importance_analysis(self, num_clusters: int = 5, num_top_features: int = 10, num_characteristics: int = 5):
+        """Run comprehensive analysis and print feature importance for each cluster."""
+        print("\n\n" + "=" * 80)
+        print("EXAMPLE 2: FEATURE IMPORTANCE ANALYSIS")
+        print("=" * 80)
+        print("\nAnalyzing which features make each cluster unique...")
 
-        Returns a list of hex color strings.
-        """
-        if n <= 0:
-            return []
+        results = self.comprehensive_analysis(n_clusters=num_clusters, metric='euclidean')
+
+        print("\n" + "=" * 80)
+        print("FEATURE IMPORTANCE BY CLUSTER")
+        print("=" * 80)
+
+        for cluster_id in sorted(results['full_clusters'].keys()):
+            members = results['full_clusters'][cluster_id]
+
+            print(f"\n{'─' * 80}")
+            print(f"CLUSTER {cluster_id} ({len(members)} members)")
+            print(f"{'─' * 80}")
+
+            display_members = members[:num_clusters]
+            if len(members) > num_clusters:
+                print(f"Example members: {', '.join(display_members)}... (+{len(members) - num_clusters} more)")
+            else:
+                print(f"Members: {', '.join(display_members)}")
+
+            importance = self.analyze_feature_importance(cluster_id, results['full_clusters'])
+
+            print(f"\nTop {num_top_features} distinguishing features:")
+            for i, (feature, score) in enumerate(list(importance.items())[:num_top_features], 1):
+                print(f"  {i:2d}. {feature:20s}: {score:.4f}")
+
+            cluster_vectors = np.array([self.normalized_data[name] for name in members])
+            cluster_mean = np.mean(cluster_vectors, axis=0)
+
+            print(f"\nCluster {cluster_id} characteristics (top {num_characteristics} features):")
+            top_x_features = list(importance.items())[:num_characteristics]
+            for feature, _ in top_x_features:
+                feature_idx = self.headers.index(feature)
+                mean_val = cluster_mean[feature_idx]
+                print(f"  {feature}: normalized mean = {mean_val:.4f}")
+
+        return results
+
+    def print_similar_entities(self, entity_name: str, top_n: int = 5, metric: str = "euclidean"):
+        """Find and print the most similar entities to the given entity."""
         try:
-            import colorsys
-            from matplotlib.colors import to_hex
+            self.find_similar_entities(entity_name, top_n=top_n, metric=metric)
+        except ValueError as e:
+            print(f"Error: {e}")
 
-            colors = []
-            # golden ratio conjugate for even hue distribution
-            phi = 0.618033988749895
-            h = 0.0
-            for i in range(n):
-                h = (h + phi) % 1.0
-                s = 0.65
-                v = 0.85
-                r, g, b = colorsys.hsv_to_rgb(h, s, v)
-                colors.append(to_hex((r, g, b)))
+    def print_compare_entities(self, first_entity_name: str, second_entity_name: str, top_n: int = 5, metric: str = "euclidean"):
+        """Compare two entities and print the results."""
+        try:
+            self.compare_entities(first_entity_name, second_entity_name, top_n_features=top_n, metric=metric)
+        except ValueError as e:
+            print(f"Error: {e}")
 
-            return colors
-        except Exception:
-            # Fallback: evenly spaced hues via matplotlib
-            cmap = plt.get_cmap('hsv')
-            return [cmap(i / float(max(n, 1))) for i in range(n)]
+    def print_compare_entity_to_group(self, entity_name: str, group: List[str], top_n: int = 5, metric: str = "euclidean"):
+        """Compare an entity to a group and print the results."""
+        try:
+            self.compare_entity_to_group(entity_name, group, top_n_features=top_n, metric=metric)
+        except ValueError as e:
+            print(f"Error: {e}")
 
-    def plot_dendrogram(self, linkage_matrix, names, title="", save_path=None, max_labels=None,
-                        color_by='threshold', color_threshold=None, n_clusters=None, palette=None,
-                        palette_name: Optional[str] = None, figsize=None, show=True):
-        """
-        Plot dendrogram
-
-        Args:
-            linkage_matrix: The linkage matrix from clustering
-            names: List of entity names
-            title: Plot title
-            save_path: Optional path to save the figure
-            max_labels: Maximum number of labels to display. If None, shows all labels.
-        """
-        # Adjust figure size based on number of entities
-        num_entities = len(names)
-
-        # Scale figure height: 0.2 inches per entity, minimum 10, maximum 100
-        if figsize is None:
-            fig_height = max(10, min(num_entities * 0.2, 100))
-            fig_width = 16
-            plt.figure(figsize=(fig_width, fig_height))
-        else:
-            plt.figure(figsize=figsize)
-
-        # Determine font size based on number of entities
-        if num_entities <= 50:
-            font_size = 10
-        elif num_entities <= 100:
-            font_size = 8
-        elif num_entities <= 150:
-            font_size = 6
-        else:
-            font_size = 5
-
-        # Choose coloring method: 'threshold' uses color_threshold passed to dendrogram;
-        # 'flat' colors branches according to flat cluster labels (fcluster with n_clusters)
-        dendro_kwargs = dict(labels=names, orientation='right', distance_sort='ascending', leaf_font_size=font_size)
-
-        if color_by == 'flat':
-            if n_clusters is None:
-                raise ValueError("n_clusters must be provided when color_by='flat'")
-
-            # Compute flat cluster labels (1..k)
-            flat_labels = fcluster(linkage_matrix, t=n_clusters, criterion='maxclust')
-            n = len(names)
-
-            # For very small datasets, skip building node mapping
-            node_leaves = {}
-            if n > 1:
-                # Build mapping node->leaf indices for each internal node (n .. n+len(Z)-1)
-                for i, row in enumerate(linkage_matrix):
-                    # linkage rows are [a, b, height, count]
-                    try:
-                        a = int(row[0])
-                        b = int(row[1])
-                    except Exception:
-                        # fallback: skip this node if indices are not valid
-                        continue
-
-                    node_id = n + i
-                    leaves = set()
-                    for child in (a, b):
-                        if child < n:
-                            leaves.add(child)
-                        else:
-                            # child should be a previously created node id
-                            # guard against unexpected indices
-                            leaves |= node_leaves.get(child, set())
-                    node_leaves[node_id] = leaves
-
-            # Map each internal node to a cluster label using the majority label among its leaves.
-            # This ensures branch colors follow the dominant flat-cluster label and match leaf label colors.
-            from collections import Counter
-            node_cluster = {}
-            for node_id, leaves in node_leaves.items():
-                leaf_lab_list = list(flat_labels[list(leaves)])
-                if not leaf_lab_list:
-                    node_cluster[node_id] = None
-                    continue
-                most_common = Counter(leaf_lab_list).most_common(1)
-                node_cluster[node_id] = most_common[0][0]
-
-            # Prepare color palette. Prefer a colorblind-friendly palette (Okabe-Ito)
-            # for small numbers of clusters, otherwise sample from a qualitative colormap.
-            if palette is None:
-                try:
-                    # color palette selection by name (if provided)
-                    if palette_name is not None:
-                        pname = palette_name.lower()
-                        if pname in ('okabe_ito', 'okabe', 'colorblind'):
-                            okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                                         '#0072B2', '#D55E00', '#CC79A7', '#000000']
-                            if n_clusters is not None and n_clusters <= len(okabe_ito):
-                                palette = okabe_ito[:n_clusters]
-                            else:
-                                palette = okabe_ito * ((n_clusters // len(okabe_ito)) + 1)
-                        elif pname in ('tab20', 'tab10', 'tab20b', 'tab20c'):
-                            cmap = plt.get_cmap(pname)
-                            cmap_colors = getattr(cmap, 'colors', None)
-                            if cmap_colors is not None:
-                                palette = list(cmap_colors)
-                            else:
-                                count = max(n_clusters or 20, 20)
-                                palette = [cmap(i / float(count)) for i in range(count)]
-                        elif pname in ('distinct', 'maxdist', 'maximally_distinct'):
-                            # Generate a maximally distinct palette for large k
-                            try:
-                                palette = self._generate_distinct_colors(n_clusters or 20)
-                            except Exception:
-                                palette = None
-                        elif pname == 'seaborn_colorblind':
-                            try:
-                                import seaborn as sns
-                                palette = sns.color_palette('colorblind', n_colors=max(8, n_clusters or 8)).as_hex()
-                            except Exception:
-                                palette = None
-                        else:
-                            # unknown name — attempt to use matplotlib colormap by name
-                            cmap = plt.get_cmap(pname)
-                            cmap_colors = getattr(cmap, 'colors', None)
-                            if cmap_colors is not None:
-                                palette = list(cmap_colors)
-                            else:
-                                count = max(n_clusters or 20, 20)
-                                palette = [cmap(i / float(count)) for i in range(count)]
-                    else:
-                        # Default behavior: prefer Okabe-Ito for small k, else tab20
-                        okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                                     '#0072B2', '#D55E00', '#CC79A7', '#000000']
-                        if n_clusters is not None and n_clusters <= len(okabe_ito):
-                            palette = okabe_ito[:n_clusters]
-                        else:
-                            cmap = plt.get_cmap('tab20')
-                            cmap_colors = getattr(cmap, 'colors', None)
-                            if cmap_colors is not None:
-                                palette = list(cmap_colors)
-                            else:
-                                # sample n colors evenly from the colormap
-                                count = max(n_clusters or 20, 20)
-                                palette = [cmap(i / float(count)) for i in range(count)]
-                except Exception:
-                    # fallback: use matplotlib's tab10 samples
-                    cmap = plt.get_cmap('tab10')
-                    palette = [cmap(i % 10) for i in range(max(10, n_clusters or 10))]
-            import matplotlib.colors as mcolors
-            # Ensure colors are matplotlib color strings (hex) for link_color_func compatibility
-            color_for_label = {lab: mcolors.to_hex(palette[(lab - 1) % len(palette)]) for lab in
-                               range(1, n_clusters + 1)}
-
-            # link_color_func uses node id (int) and should return color
-            def link_color_func(node_id):
-                lab = node_cluster.get(node_id, None)
-                return color_for_label[lab] if lab is not None else '0.5'  # gray for mixed nodes
-
-            dendro_kwargs['link_color_func'] = link_color_func
-
-        else:
-            # threshold coloring (default behavior)
-            if color_threshold is not None:
-                dendro_kwargs['color_threshold'] = color_threshold
-
-        # Always show labels, with chosen coloring behavior
-        dn = dendrogram(linkage_matrix, **dendro_kwargs)
-
-        # If flat coloring, also color the leaf labels to make clusters visually distinct
-        if color_by == 'flat':
-            try:
-                ax = plt.gca()
-                # dn['leaves'] gives leaf indices in plotting order
-                leaves = dn.get('leaves', None)
-                if leaves is not None:
-                    # yticklabels correspond to leaves for orientation='right'
-                    yticklabels = ax.get_yticklabels()
-                    for i, leaf_idx in enumerate(leaves):
-                        if i < len(yticklabels):
-                            lab = flat_labels[leaf_idx]
-                            col = color_for_label.get(lab, '0.5')
-                            # matplotlib may use RGBA tuples; set_color accepts them
-                            yticklabels[i].set_color(col)
-
-                    # Recolor link segments robustly by matching dendrogram coordinate
-                    # pairs (icoord/dcoord) returned by scipy's dendrogram. For each
-                    # plotted link (one per icoord/dcoord), if any of its plotting
-                    # coordinates touches a leaf position we recolor that link to
-                    # the corresponding leaf's cluster color. This avoids fragile
-                    # float-equality checks against tick positions alone.
-                    try:
-                        icoords = dn.get('icoord', [])
-                        dcoords = dn.get('dcoord', [])
-                        color_list = dn.get('color_list', [])
-
-                        # Map plotted leaf order to their y-positions (orientation='right')
-                        leaf_positions = [lbl.get_position()[1] for lbl in yticklabels]
-
-                        # Iterate over each plotted link coord set and see if it touches
-                        # any leaf position. If so, pick that leaf's color.
-                        for idx, (ico, dco) in enumerate(zip(icoords, dcoords)):
-                            # ico/dco are length-4 coordinate lists (plot coords)
-                            # Check if any value in ico is close to a leaf position
-                            assigned_color = None
-                            for li, leaf_pos in enumerate(leaf_positions):
-                                # use a reasonable tolerance in plotting coords
-                                if any(abs(float(v) - float(leaf_pos)) < 1e-3 for v in ico):
-                                    # leaf index li corresponds to leaves[li]
-                                    if li < len(leaves):
-                                        lab = flat_labels[leaves[li]]
-                                        assigned_color = color_for_label.get(lab, None)
-                                        break
-
-                            if assigned_color is None:
-                                # no leaf touched; skip recolor for this link
-                                continue
-
-                            # Find the matching Line2D object on the axes by comparing
-                            # its x/y data to the coord pair (allow swapped coords
-                            # depending on orientation). Use a tolerant allclose.
-                            for line in ax.get_lines():
-                                try:
-                                    xdata = np.asarray(line.get_xdata(), dtype=float)
-                                    ydata = np.asarray(line.get_ydata(), dtype=float)
-                                except Exception:
-                                    continue
-
-                                # Two possible orientations: (ico -> x, dco -> y) or swapped.
-                                if (xdata.size == 4 and ydata.size == 4 and
-                                        (np.allclose(xdata, ico, atol=1e-3) and np.allclose(ydata, dco, atol=1e-3)) or
-                                        (np.allclose(xdata, dco, atol=1e-3) and np.allclose(ydata, ico, atol=1e-3))):
-                                    try:
-                                        line.set_color(assigned_color)
-                                    except Exception:
-                                        pass
-                                    break
-                    except Exception:
-                        # Coloring links is an enhancement; silently continue on any error
-                        pass
-
-                # Add a legend mapping colors to cluster ids
-                import matplotlib.patches as mpatches
-                handles = []
-                for lab, col in color_for_label.items():
-                    handles.append(mpatches.Patch(color=col, label=f'Cluster {lab}'))
-                # place legend on the right
-                ax.legend(handles=handles, title='Flat clusters', bbox_to_anchor=(1.02, 1), loc='upper left')
-            except Exception:
-                # Fail silently on any plotting oddities; colors are an enhancement only
-                pass
-
-        plt.title(title, fontsize=16, pad=20)
-        plt.xlabel('Distance', fontsize=14)
-        plt.ylabel('Entity Names', fontsize=14)
-        plt.tight_layout()
-
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-            print(f"✓ Saved dendrogram to {save_path}")
-            print(f"  ({num_entities} entities shown with font size {font_size})")
-
-        if show:
-            plt.show()
-        else:
-            # Close the figure to avoid displaying it in non-interactive runs
-            plt.close()
+    def print_compare_group_to_group(self, group_a: List[str], group_b: List[str], top_n: int = 5, metric: str = "euclidean"):
+        """Compare two groups and print the results."""
+        try:
+            self.compare_group_to_group(group_a, group_b, top_n_features=top_n, metric=metric)
+        except ValueError as e:
+            print(f"Error: {e}")
 
     def export_results(self, results, filename="analysis_results.json"):
         """Export analysis results to JSON"""
@@ -1600,277 +1465,3 @@ class MultiDimensionalAnalyzer:
 
             return clusters, linkage_matrix, plot_names
         return None, None, None
-
-
-def feature_importance_analysis(num_clusters: int = 5, num_top_features: int = 10, num_characteristics: int = 5):
-    print("\n\n" + "=" * 80)
-    print("EXAMPLE 2: FEATURE IMPORTANCE ANALYSIS")
-    print("=" * 80)
-    print("\nAnalyzing which features make each cluster unique...")
-
-    # Run comprehensive analysis
-    results = analyzer.comprehensive_analysis(n_clusters=num_clusters, metric='euclidean')
-
-    # Analyze feature importance for each cluster
-    print("\n" + "=" * 80)
-    print("FEATURE IMPORTANCE BY CLUSTER")
-    print("=" * 80)
-
-    for cluster_id in sorted(results['full_clusters'].keys()):
-        members = results['full_clusters'][cluster_id]
-
-        print(f"\n{'─' * 80}")
-        print(f"CLUSTER {cluster_id} ({len(members)} members)")
-        print(f"{'─' * 80}")
-
-        # Show some example members
-        display_members = members[:num_clusters]
-        if len(members) > num_clusters:
-            print(f"Example members: {', '.join(display_members)}... (+{len(members) - num_clusters} more)")
-        else:
-            print(f"Members: {', '.join(display_members)}")
-
-        # Calculate feature importance
-        importance = analyzer.analyze_feature_importance(cluster_id, results['full_clusters'])
-
-        # Show top X distinguishing features
-        print(f"\nTop {num_top_features} distinguishing features:")
-        for i, (feature, score) in enumerate(list(importance.items())[:num_top_features], 1):
-            print(f"  {i:2d}. {feature:20s}: {score:.4f}")
-
-        # Calculate cluster mean for top features to show actual values
-        cluster_vectors = np.array([analyzer.normalized_data[name] for name in members])
-        cluster_mean = np.mean(cluster_vectors, axis=0)
-
-        print(f"\nCluster {cluster_id} characteristics (top {num_characteristics} features):")
-        top_x_features = list(importance.items())[:num_characteristics]
-        for feature, _ in top_x_features:
-            feature_idx = analyzer.headers.index(feature)
-            mean_val = cluster_mean[feature_idx]
-            print(f"  {feature}: normalized mean = {mean_val:.4f}")
-
-    return results
-
-
-def print_similar_entities(entity_name: str, top_n: int = 5, metric: str = "euclidean"):
-    try:
-        analyzer.find_similar_entities(entity_name, top_n=top_n, metric=metric)
-    except ValueError as e:
-        print(f"Error: {e}")
-
-
-def print_compare_entities(first_entity_name: str, second_entity_name: str, top_n: int = 5, metric: str = "euclidean"):
-    try:
-        analyzer.compare_entities(first_entity_name, second_entity_name, top_n_features=top_n, metric=metric)
-    except ValueError as e:
-        print(f"Error: {e}")
-
-
-def print_compare_entity_to_group(entity_name: str, group: List[str], top_n: int = 5, metric: str = "euclidean"):
-    try:
-        analyzer.compare_entity_to_group(entity_name, group, top_n_features=top_n, metric=metric)
-    except ValueError as e:
-        print(f"Error: {e}")
-
-
-def print_compare_group_to_group(group_a: List[str], group_b: List[str], top_n: int = 5, metric: str = "euclidean"):
-    try:
-        analyzer.compare_group_to_group(group_a, group_b, top_n_features=top_n, metric=metric)
-    except ValueError as e:
-        print(f"Error: {e}")
-
-
-def create_plot_dendrogram(title: str = "Dendrogram", save_path_name: str = None, num_clusters: int = 5,
-                           per_category_dendrogram: bool = False):
-    print("\n\n" + "=" * 80)
-    print("GENERATING DENDROGRAM")
-    print("=" * 80)
-
-    # Default (average linkage) dendrogram
-    analyzer.plot_dendrogram(
-        results['full_linkage'],
-        results['names'],
-        title=title,
-        save_path=f"{save_path_name}.png",
-        show=False
-    )
-
-    # Custom-colored dendrogram by flat clusters
-    try:
-        # Prefer a colorblind-friendly base palette for small k, else use tab20
-        okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                     '#0072B2', '#D55E00', '#CC79A7', '#000000']
-        if 7 <= len(okabe_ito):
-            palette = okabe_ito * 4  # repeat to ensure enough colors if needed
-        else:
-            cmap = plt.get_cmap('tab20')
-            cmap_colors = getattr(cmap, 'colors', None)
-            if cmap_colors is not None:
-                palette = list(cmap_colors)
-            else:
-                palette = [plt.get_cmap('tab20')(i % 20) for i in range(25)]
-
-        analyzer.plot_dendrogram(
-            results['full_linkage'],
-            results['names'],
-            title=f"{title} (Flat-cluster Colors)",
-            save_path=f"{save_path_name}_custom.png",
-            color_by='flat',
-            n_clusters=num_clusters,
-            palette=palette
-        )
-        print(f"✓ Saved custom-colored dendrogram to {save_path_name}_custom.png")
-        # Also generate a version using the maximally-distinct palette for comparison
-        try:
-            analyzer.plot_dendrogram(
-                results['full_linkage'],
-                results['names'],
-                title=f"{title} (Distinct Palette)",
-                save_path=f"{save_path_name}_distinct.png",
-                color_by='flat',
-                n_clusters=num_clusters,
-                palette_name='distinct'
-            )
-            print(f"✓ Saved distinct-palette dendrogram to {save_path_name}_distinct.png")
-        except Exception as e:
-            print(f"Error generating distinct-palette dendrogram: {e}")
-    except Exception as e:
-        print(f"Error generating custom-colored dendrogram: {e}")
-
-    # Generate per-category dendrograms (if categories exist)
-    # Set this flag to False to skip creating per-category dendrogram PNGs
-    generate_category_dendrograms = per_category_dendrogram
-    if analyzer.has_categories and generate_category_dendrograms:
-        try:
-            okabe_ito = ['#E69F00', '#56B4E9', '#009E73', '#F0E442',
-                         '#0072B2', '#D55E00', '#CC79A7', '#000000']
-            palette = okabe_ito * 4
-        except Exception:
-            palette = None
-
-        for category, pair in results.get('category_linkage', {}).items():
-            try:
-                cat_linkage, cat_names = pair
-                safe_cat = category.replace(' ', '_')
-                fname_base = f"dendrogram_{safe_cat}"
-
-                # Default dendrogram for the category
-                analyzer.plot_dendrogram(
-                    cat_linkage,
-                    cat_names,
-                    title=f"Stats - {category} (Category)",
-                    save_path=f"{fname_base}.png",
-                    show=False
-                )
-
-                # Flat-colored dendrogram for the category
-                # determine n_clusters for coloring (fallback to 3)
-                n_clusters_cat = 3
-                if 'category_clusters' in results and category in results['category_clusters']:
-                    n_clusters_cat = max(1, len(results['category_clusters'][category]))
-
-                try:
-                    analyzer.plot_dendrogram(
-                        cat_linkage,
-                        cat_names,
-                        title=f"Stats - {category} (Flat-cluster Colors)",
-                        save_path=f"{fname_base}_custom.png",
-                        color_by='flat',
-                        n_clusters=n_clusters_cat,
-                        palette=palette,
-                        show=False
-                    )
-                    print(f"✓ Saved custom-colored dendrogram to {fname_base}_custom.png")
-                except Exception as e:
-                    print(f"Error generating custom-colored dendrogram for {category}: {e}")
-
-            except Exception as e:
-                print(f"Error generating dendrograms for category '{category}': {e}")
-
-
-# Example usage
-if __name__ == "__main__":
-    # Example: categories may map to a single (start,end) tuple or a list/tuple of ranges.
-    # For example, Economy data could be in two disjoint ranges in the feature vector:
-    #   'Economy': [(0,5), (25,30)]  -> concatenates features 0-4 and 25-29 into the Economy vector
-    category_definitions = {
-        'HP': [(0, 2), (12, 14)],
-        'MP': [(2, 4), (15, 17)],
-        'Move Speed': (4, 5),
-        'Armor': [(5, 7)],
-        'Spell Block': [(8, 10)],
-        'Attack Range': [(10, 11)],
-    }
-
-    print("=" * 80)
-    print("MULTI-DIMENSIONAL ANALYZER - EXAMPLE USAGE")
-    print("=" * 80)
-
-    print("\n\n### EXAMPLE: Champion Stats Analysis ###")
-
-    # Initialize analyzer
-    analyzer = MultiDimensionalAnalyzer()
-    # analyzer = MultiDimensionalAnalyzer(category_definitions)             # Used when you know the categories ahead of time
-
-    analyzer.load_data_from_csv("patch_16.7.1_champStats.csv")
-
-    # Auto-detect 8 categories
-    analyzer.auto_detect_categories(num_categories=8)                       # Used when you don't know the categories ahead of time
-
-    # Normalize using positive range (champion stats are non-negative)
-    analyzer.normalize_all_data(method='minmax_positive')
-
-    # ============================================================================
-    # EXAMPLE 2: Feature Importance Analysis
-    # ============================================================================
-
-    results = feature_importance_analysis()
-
-    # ============================================================================
-    # Additional Examples
-    # ============================================================================
-
-    # Find similar champions
-    print("\n\n" + "=" * 80)
-    print("FINDING SIMILAR CHAMPIONS")
-    print("=" * 80)
-
-    metric = 'euclidean'
-
-    print_similar_entities('Aatrox', top_n=5, metric=metric)
-    print_similar_entities('Rek\'Sai', top_n=5, metric=metric)
-    print_similar_entities('Mordekaiser', top_n=5, metric=metric)
-
-    print_compare_entities('Aatrox', 'Rek\'Sai', top_n=5, metric=metric)
-    print_compare_entities('Aatrox', 'Mordekaiser', top_n=5, metric=metric)
-    print_compare_entities('Rek\'Sai', 'Mordekaiser', top_n=5, metric=metric)
-    print_compare_entity_to_group('Aatrox', ['Rek\'Sai', 'Mordekaiser'], top_n=3, metric=metric)
-    print_compare_group_to_group(['Aatrox', 'Ahri'], ['Rek\'Sai', 'Mordekaiser'], top_n=3, metric=metric)
-
-    analyzer.print_group_data(['Rek\'Sai', 'Mordekaiser'], group_name="Rek-Morde", top_n=5, print_all_features=False)
-
-    # Plot dendrogram
-    dendrogram_title = "Champion Dendrogram"
-    save_path_name = "league_champion_dendrogram"
-    n_clusters = 8
-
-    create_plot_dendrogram(dendrogram_title, save_path_name, n_clusters)
-
-    # Export results
-    results_file_path = "champion_analysis_results.json"
-    analyzer.export_results(results, results_file_path)
-
-    # Final summary
-    print(f"\n{'=' * 80}")
-    print("ANALYSIS COMPLETE!")
-    print(f"{'=' * 80}")
-    print("\nKey Examples Demonstrated:")
-    print("1. ✓ Different linkage methods (average, complete, single, ward)")
-    print("2. ✓ Feature importance analysis for each cluster")
-    print("3. ✓ Finding similar entities")
-    print("4. ✓ Dendrogram visualization")
-    print("5. ✓ Results export to JSON")
-
-    print("\nGenerated Files:")
-    print("- Dendrogram visualization")
-    print("- Analysis results JSON")
