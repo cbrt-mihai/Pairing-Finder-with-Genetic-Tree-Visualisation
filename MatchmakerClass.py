@@ -1,13 +1,675 @@
 import json
+import math
 import random
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.spatial.distance import pdist, squareform
 
 from MultiDimensionalAnalyzerClass import MultiDimensionalAnalyzer
+
+
+# ======================================================================
+# MMR Formula base + built-in implementations
+# ======================================================================
+
+class MMRFormula(ABC):
+    """
+    Abstract base class for MMR calculation strategies.
+
+    Subclass this to implement a custom MMR formula.  The main entry-point is
+    :meth:`player_mmr`, which receives a single player's normalized feature
+    vector, the header list, and contextual metadata (team size, game team
+    size, etc.) and returns a scalar MMR value.
+
+    Optionally override :meth:`team_mmr` to aggregate per-player MMRs into a
+    team score in a non-default way (default: mean of player MMRs).
+
+    Two shared building-block helpers are provided so subclasses stay DRY:
+
+    - :meth:`_weighted_ratio` — converts a feature vector + weight dict into a
+      normalised 0–1 "strength ratio".
+    - :meth:`_scale_to_range` — linearly maps a 0–1 ratio onto
+      ``[mmr_min, mmr_max]``.
+
+    A minimal custom formula only needs to call these two helpers::
+
+        class MyFormula(MMRFormula):
+            name = "MyFormula"
+            def player_mmr(self, fv, headers, *, team_size=1, game_team_size=2,
+                           player_name="", extra=None):
+                ratio = self._weighted_ratio(fv, headers, {})
+                return self._scale_to_range(ratio, 0, 3000)
+    """
+
+    @abstractmethod
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """
+        Compute the MMR for a single player.
+
+        Args:
+            feature_vector: Normalized feature vector for this player.
+            headers: Feature names matching ``feature_vector`` positions.
+            team_size: Number of players on this player's team.
+            game_team_size: Number of teams in the game (e.g. 2 for 1v1).
+            player_name: Optional name for logging / formula decisions.
+            extra: Arbitrary dict of additional context (e.g. raw win-rate).
+
+        Returns:
+            Scalar MMR value (higher = stronger player).
+        """
+
+    def team_mmr(self, player_mmrs: List[float]) -> float:
+        """
+        Aggregate per-player MMR values into a single team MMR.
+
+        Default implementation: arithmetic mean.  Override for other
+        aggregation strategies (sum, geometric mean, etc.).
+
+        Args:
+            player_mmrs: List of individual player MMR values.
+
+        Returns:
+            Team-level MMR scalar.
+        """
+        return float(np.mean(player_mmrs)) if player_mmrs else 0.0
+
+    @property
+    def name(self) -> str:
+        """Human-readable name used in reports."""
+        return self.__class__.__name__
+
+    # ------------------------------------------------------------------
+    # Shared building-block helpers (available to every subclass)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _weighted_ratio(
+        feature_vector: np.ndarray,
+        headers: List[str],
+        feature_weights: Dict[str, float],
+    ) -> float:
+        """Convert a feature vector into a normalised [0, 1] strength ratio.
+
+        Each feature is multiplied by its weight (default 1.0 for unspecified
+        features), the weight vector is L1-normalised so it sums to 1, and the
+        resulting weighted L2-norm is divided by the maximum possible norm
+        (achieved when every feature equals 1).
+
+        Args:
+            feature_vector: Normalized feature values for one player.
+            headers: Feature names aligned with ``feature_vector``.
+            feature_weights: ``{feature_name: weight}`` overrides.
+
+        Returns:
+            Float in roughly [0, 1] (may slightly exceed 1 for extreme inputs).
+        """
+        weights = np.array(
+            [feature_weights.get(h, 1.0) for h in headers], dtype=float
+        )
+        total_w = weights.sum()
+        if total_w <= 0:
+            return 0.0
+        weights /= total_w
+        raw = float(np.linalg.norm(feature_vector * weights))
+        max_possible = float(np.linalg.norm(weights))
+        return raw / max_possible if max_possible > 0 else 0.0
+
+    @staticmethod
+    def _scale_to_range(ratio: float, mmr_min: float, mmr_max: float) -> float:
+        """Linearly map a [0, 1] ratio onto [mmr_min, mmr_max].
+
+        Args:
+            ratio: Normalised strength value (output of :meth:`_weighted_ratio`).
+            mmr_min: Lower bound of the output MMR scale.
+            mmr_max: Upper bound of the output MMR scale.
+
+        Returns:
+            Scalar MMR in [mmr_min, mmr_max] (unclamped for ratio outside [0,1]).
+        """
+        return mmr_min + ratio * (mmr_max - mmr_min)
+
+
+class WeightedStrengthFormula(MMRFormula):
+    """
+    MMR = weighted L2-norm of the player's normalized feature vector, scaled
+    to a configurable range.
+
+    This is the simplest formula: each feature is multiplied by its weight,
+    and the result is the Euclidean norm of the weighted vector, then
+    linearly mapped to ``[mmr_min, mmr_max]``.
+
+    Args:
+        feature_weights: ``{feature_name: weight}`` overrides.  Missing
+            features default to weight 1.0.
+        mmr_min: Lower bound of the output MMR range (default 0).
+        mmr_max: Upper bound of the output MMR range (default 3000).
+        scale_by_team_size: If ``True``, slightly reduces MMR for larger
+            teams (simulates diminishing individual impact in big rosters).
+
+    Examples::
+
+        f = WeightedStrengthFormula(
+            feature_weights={'KDR': 2.0, 'Accuracy': 1.5},
+            mmr_min=500, mmr_max=3500,
+        )
+    """
+
+    def __init__(
+        self,
+        feature_weights: Optional[Dict[str, float]] = None,
+        mmr_min: float = 0.0,
+        mmr_max: float = 3000.0,
+        scale_by_team_size: bool = False,
+    ):
+        self.feature_weights = feature_weights or {}
+        self.mmr_min = mmr_min
+        self.mmr_max = mmr_max
+        self.scale_by_team_size = scale_by_team_size
+
+    @property
+    def name(self) -> str:
+        return "WeightedStrength"
+
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        ratio = self._weighted_ratio(feature_vector, headers, self.feature_weights)
+        mmr = self._scale_to_range(ratio, self.mmr_min, self.mmr_max)
+
+        if self.scale_by_team_size and team_size > 1:
+            mmr *= 1.0 / math.log2(1 + team_size)
+
+        return float(mmr)
+
+
+class WinRateAdjustedFormula(MMRFormula):
+    """
+    MMR = base strength (weighted norm) × win-rate multiplier.
+
+    Requires a ``win_rate_column`` to be present in the analyzer headers.
+    The win-rate value (assumed 0–1 after normalization) is used as a
+    performance multiplier, amplified by ``win_rate_weight``.
+
+    Args:
+        win_rate_column: Name of the win-rate feature column.
+        win_rate_weight: Exponent applied to the win-rate (> 1 amplifies
+            differences, < 1 flattens them).  Default ``1.5``.
+        feature_weights: Per-feature weight overrides for the base strength.
+        mmr_min: Lower bound of output range.
+        mmr_max: Upper bound of output range.
+
+    Examples::
+
+        f = WinRateAdjustedFormula(
+            win_rate_column='Win Rate',
+            win_rate_weight=2.0,
+            mmr_max=5000,
+        )
+    """
+
+    def __init__(
+        self,
+        win_rate_column: str = "Win Rate",
+        win_rate_weight: float = 1.5,
+        feature_weights: Optional[Dict[str, float]] = None,
+        mmr_min: float = 0.0,
+        mmr_max: float = 3000.0,
+    ):
+        self.win_rate_column = win_rate_column
+        self.win_rate_weight = win_rate_weight
+        self.feature_weights = feature_weights or {}
+        self.mmr_min = mmr_min
+        self.mmr_max = mmr_max
+
+    @property
+    def name(self) -> str:
+        return "WinRateAdjusted"
+
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        ratio = self._weighted_ratio(feature_vector, headers, self.feature_weights)
+
+        # Win-rate multiplier
+        wr = 0.5  # neutral default
+        if self.win_rate_column in headers:
+            idx = headers.index(self.win_rate_column)
+            wr = float(np.clip(feature_vector[idx], 0.0, 1.0))
+        wr_multiplier = (wr ** self.win_rate_weight) / (0.5 ** self.win_rate_weight)
+
+        mmr = self._scale_to_range(ratio * wr_multiplier, self.mmr_min, self.mmr_max)
+        return float(np.clip(mmr, self.mmr_min, self.mmr_max * 2))
+
+
+class TeamSizeScaledFormula(MMRFormula):
+    """
+    MMR that explicitly accounts for both team size and game team count.
+
+    Larger teams dilute individual contribution; more teams in a game
+    increase the competitive pressure.  Both effects are configurable.
+
+    Formula::
+
+        base  = weighted_norm(feature_vector) / max_possible_norm
+        scale = team_size_factor(team_size) × game_teams_factor(game_team_size)
+        mmr   = mmr_min + base × scale × (mmr_max − mmr_min)
+
+    Args:
+        feature_weights: Per-feature weight overrides.
+        mmr_min: Lower bound.
+        mmr_max: Upper bound.
+        team_size_exponent: Exponent in ``1 / team_size ** exp``.  Higher
+            values penalize large teams more (default ``0.3``).
+        game_teams_exponent: Exponent in ``game_team_size ** exp``.  Higher
+            values reward games with more competing teams (default ``0.2``).
+
+    Examples::
+
+        f = TeamSizeScaledFormula(
+            feature_weights={'KDR': 2.0},
+            team_size_exponent=0.5,
+            game_teams_exponent=0.3,
+        )
+    """
+
+    def __init__(
+        self,
+        feature_weights: Optional[Dict[str, float]] = None,
+        mmr_min: float = 0.0,
+        mmr_max: float = 3000.0,
+        team_size_exponent: float = 0.3,
+        game_teams_exponent: float = 0.2,
+    ):
+        self.feature_weights = feature_weights or {}
+        self.mmr_min = mmr_min
+        self.mmr_max = mmr_max
+        self.team_size_exponent = team_size_exponent
+        self.game_teams_exponent = game_teams_exponent
+
+    @property
+    def name(self) -> str:
+        return "TeamSizeScaled"
+
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        base = self._weighted_ratio(feature_vector, headers, self.feature_weights)
+
+        ts_factor = 1.0 / max(team_size ** self.team_size_exponent, 1e-9)
+        gt_factor = max(game_team_size, 1) ** self.game_teams_exponent
+        scale = ts_factor * gt_factor
+
+        return float(self._scale_to_range(base * scale, self.mmr_min, self.mmr_max))
+
+
+class EloStyleFormula(MMRFormula):
+    """
+    Stat-seeded Elo-style MMR with configurable K-factor.
+
+    Initializes each player's MMR by mapping their weighted-norm stat
+    strength to the Elo range.  Post-game, use
+    :meth:`Matchmaker.update_mmr_from_outcome` to apply proper Elo deltas.
+
+    Args:
+        feature_weights: Per-feature weight overrides.
+        mmr_base: Elo midpoint (default 1200, à la chess).
+        mmr_range: ± spread around the base (default 800).
+        k_factor: Elo K-factor used in :meth:`Matchmaker.update_mmr_from_outcome`
+            (stored here for reference; not used during initial seeding).
+        scale_by_team_size: Reduce initial MMR for larger team sizes.
+
+    Examples::
+
+        f = EloStyleFormula(mmr_base=1500, mmr_range=1000, k_factor=32)
+    """
+
+    def __init__(
+        self,
+        feature_weights: Optional[Dict[str, float]] = None,
+        mmr_base: float = 1200.0,
+        mmr_range: float = 800.0,
+        k_factor: float = 32.0,
+        scale_by_team_size: bool = False,
+    ):
+        self.feature_weights = feature_weights or {}
+        self.mmr_base = mmr_base
+        self.mmr_range = mmr_range
+        self.k_factor = k_factor
+        self.scale_by_team_size = scale_by_team_size
+
+    @property
+    def name(self) -> str:
+        return "EloStyle"
+
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        ratio = self._weighted_ratio(feature_vector, headers, self.feature_weights)
+        # Map [0, 1] → [base - range, base + range]
+        mmr = self._scale_to_range(ratio, self.mmr_base - self.mmr_range,
+                                   self.mmr_base + self.mmr_range)
+
+        if self.scale_by_team_size and team_size > 1:
+            mmr -= math.log2(team_size) * (self.mmr_range * 0.05)
+
+        return float(mmr)
+
+
+class CompositeFormula(MMRFormula):
+    """
+    Linearly combine multiple :class:`MMRFormula` instances with weights.
+
+    Useful when you want to blend, say, 60% ``WeightedStrength`` with 40%
+    ``WinRateAdjusted``.
+
+    Args:
+        formulas: List of ``(formula, weight)`` pairs.  Weights are
+            automatically normalised to sum to 1.
+
+    Examples::
+
+        f = CompositeFormula([
+            (WeightedStrengthFormula(mmr_max=3000), 0.6),
+            (WinRateAdjustedFormula(win_rate_column='Win Rate'), 0.4),
+        ])
+    """
+
+    def __init__(self, formulas: List[Tuple["MMRFormula", float]]):
+        if not formulas:
+            raise ValueError("CompositeFormula requires at least one (formula, weight) pair.")
+        self.formulas = formulas
+        total_w = sum(w for _, w in formulas)
+        if total_w <= 0:
+            raise ValueError("CompositeFormula weights must sum to a positive value.")
+        self._normalized: List[Tuple["MMRFormula", float]] = [
+            (f, w / total_w) for f, w in formulas
+        ]
+
+    @property
+    def name(self) -> str:
+        parts = "+".join(f"{f.name}×{w:.2f}" for f, w in self._normalized)
+        return f"Composite({parts})"
+
+    def player_mmr(
+        self,
+        feature_vector: np.ndarray,
+        headers: List[str],
+        *,
+        team_size: int = 1,
+        game_team_size: int = 2,
+        player_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        total = 0.0
+        for formula, weight in self._normalized:
+            total += weight * formula.player_mmr(
+                feature_vector,
+                headers,
+                team_size=team_size,
+                game_team_size=game_team_size,
+                player_name=player_name,
+                extra=extra,
+            )
+        return float(total)
+
+    def team_mmr(self, player_mmrs: List[float]) -> float:
+        return float(np.mean(player_mmrs)) if player_mmrs else 0.0
+
+
+# ======================================================================
+# MMR formula registry  (plug-and-play, same pattern as metric strings)
+# ======================================================================
+
+#: Maps every built-in shorthand string to its :class:`MMRFormula` class.
+#: Extend this dict via :func:`register_mmr_formula` to add custom modes.
+#:
+#: Built-in keys:
+#:   ``"weighted_strength"``, ``"win_rate_adjusted"``,
+#:   ``"team_size_scaled"``, ``"elo_style"``
+MMR_FORMULAS: Dict[str, type] = {
+    "weighted_strength": WeightedStrengthFormula,
+    "win_rate_adjusted": WinRateAdjustedFormula,
+    "team_size_scaled":  TeamSizeScaledFormula,
+    "elo_style":         EloStyleFormula,
+}
+
+
+def register_mmr_formula(name: str, formula_class: type) -> None:
+    """Register a custom :class:`MMRFormula` subclass under a shorthand string.
+
+    After registration the name works everywhere a formula string is accepted —
+    ``MMRSpec(formula='my_mode')``, ``mm.compute_mmr(spec, formula='my_mode')``,
+    etc. — exactly like the built-in ``'weighted_strength'`` shorthand.
+
+    Args:
+        name: Shorthand key (e.g. ``"glicko_style"``).
+        formula_class: An uninstantiated subclass of :class:`MMRFormula`.
+
+    Raises:
+        TypeError: If *formula_class* is not a subclass of :class:`MMRFormula`.
+
+    Examples::
+
+        class GlickoFormula(MMRFormula):
+            name = "Glicko"
+            def player_mmr(self, fv, headers, *, team_size=1,
+                           game_team_size=2, player_name="", extra=None):
+                ratio = self._weighted_ratio(fv, headers, {})
+                return self._scale_to_range(ratio, 100, 3000)
+
+        register_mmr_formula("glicko", GlickoFormula)
+        mmr = mm.compute_mmr(spec, formula="glicko")
+    """
+    if not (isinstance(formula_class, type) and issubclass(formula_class, MMRFormula)):
+        raise TypeError(
+            f"formula_class must be a subclass of MMRFormula, got {formula_class!r}."
+        )
+    MMR_FORMULAS[name] = formula_class
+
+
+def resolve_mmr_formula(
+    formula: Union["MMRFormula", str, None],
+    *,
+    feature_weights: Optional[Dict[str, float]] = None,
+    win_rate_column: str = "Win Rate",
+) -> "MMRFormula":
+    """Resolve a formula string, instance, or ``None`` into an :class:`MMRFormula`.
+
+    This is the single resolution path used by all MMR methods — identical in
+    spirit to how ``'euclidean'`` / ``'cosine'`` strings are resolved for
+    similarity metrics.
+
+    Resolution rules:
+
+    1. ``None`` → :class:`WeightedStrengthFormula` (default).
+    2. An :class:`MMRFormula` instance → returned as-is.
+    3. A string key present in :data:`MMR_FORMULAS` → instantiated with
+       *feature_weights* (and *win_rate_column* for ``"win_rate_adjusted"``).
+    4. Any other value → ``ValueError`` listing valid keys.
+
+    Args:
+        formula: A shorthand string (e.g. ``'elo_style'``), an already-
+            instantiated :class:`MMRFormula`, or ``None`` for the default.
+        feature_weights: Forwarded to the constructed formula's constructor
+            when *formula* is a string.  Ignored for instances.
+        win_rate_column: Forwarded to :class:`WinRateAdjustedFormula` when
+            *formula* is ``"win_rate_adjusted"``.
+
+    Returns:
+        A ready-to-use :class:`MMRFormula` instance.
+
+    Raises:
+        ValueError: If *formula* is an unrecognised string.
+
+    Examples::
+
+        f = resolve_mmr_formula('weighted_strength')
+        f = resolve_mmr_formula('elo_style', feature_weights={'KDR': 2.0})
+        f = resolve_mmr_formula(EloStyleFormula(mmr_base=1500))
+        f = resolve_mmr_formula(None)   # → WeightedStrengthFormula()
+    """
+    if formula is None:
+        return WeightedStrengthFormula(feature_weights=feature_weights or {})
+
+    if isinstance(formula, MMRFormula):
+        return formula
+
+    if isinstance(formula, str):
+        if formula not in MMR_FORMULAS:
+            valid = "', '".join(sorted(MMR_FORMULAS))
+            raise ValueError(
+                f"Unknown MMR formula '{formula}'. "
+                f"Valid shorthands: '{valid}'. "
+                "Pass an MMRFormula instance or register a custom formula with "
+                "register_mmr_formula()."
+            )
+        cls = MMR_FORMULAS[formula]
+        fw = feature_weights or {}
+        # WinRateAdjusted needs the extra win_rate_column kwarg
+        if cls is WinRateAdjustedFormula:
+            return cls(win_rate_column=win_rate_column, feature_weights=fw)
+        # All other built-ins (and custom subclasses that follow the convention)
+        # accept feature_weights as first kwarg
+        try:
+            return cls(feature_weights=fw)
+        except TypeError:
+            # Custom class doesn't take feature_weights — instantiate bare
+            return cls()
+
+    raise ValueError(
+        f"formula must be a string shorthand, an MMRFormula instance, or None. "
+        f"Got {type(formula).__name__!r}."
+    )
+
+
+# ======================================================================
+# MMRSpec dataclass
+# ======================================================================
+
+#: Type alias for the ``formula`` field of :class:`MMRSpec` and the
+#: ``formula=`` parameter of MMR methods.  Accepts any registered shorthand
+#: string, an :class:`MMRFormula` instance, or ``None`` (→ default).
+MMRFormulaLike = Union[MMRFormula, str, None]
+
+
+@dataclass
+class MMRSpec:
+    """
+    Configuration for MMR computation.
+
+    The ``formula`` field (and the matching ``formula=`` parameter on
+    :meth:`Matchmaker.compute_mmr`) accept **any string registered in**
+    :data:`MMR_FORMULAS`, an :class:`MMRFormula` instance, or ``None``
+    (uses :class:`WeightedStrengthFormula`).  This mirrors how ``metric=``
+    works on comparison methods — a plain string is enough.
+
+    Built-in formula shorthands:
+
+    +------------------------+----------------------------------------------------+
+    | ``'weighted_strength'``| Weighted L2-norm → ``[mmr_min, mmr_max]``          |
+    +------------------------+----------------------------------------------------+
+    | ``'win_rate_adjusted'``| Strength × win-rate exponent multiplier            |
+    +------------------------+----------------------------------------------------+
+    | ``'team_size_scaled'`` | Strength scaled by team-size and game-team factors |
+    +------------------------+----------------------------------------------------+
+    | ``'elo_style'``        | Stat-seeded Elo rating centred on ``mmr_base``     |
+    +------------------------+----------------------------------------------------+
+
+    Custom formulas can be registered globally::
+
+        register_mmr_formula("my_mode", MyFormulaClass)
+        MMRSpec(formula="my_mode")
+
+    Args:
+        formula: Shorthand string, :class:`MMRFormula` instance, or ``None``
+            (default ``'weighted_strength'``).
+        feature_weights: Per-feature weight overrides forwarded when *formula*
+            is a string shorthand.  Ignored for instances.
+        win_rate_column: Win-rate column name, forwarded to
+            ``'win_rate_adjusted'``.
+        default_team_size: Fallback team size when ``matchmake_results`` is
+            not supplied.
+        default_game_team_size: Fallback teams-per-game count.
+        team_aggregation: How player MMRs combine into a team MMR —
+            ``"mean"`` (default), ``"sum"``, ``"min"``, ``"max"``,
+            ``"median"``.
+        mmr_floor: Optional lower clamp.
+        mmr_ceil: Optional upper clamp.
+        entity_pool: Subset of entities (default: all).
+
+    Examples::
+
+        # Quickest possible — string shorthand only
+        MMRSpec(formula='elo_style')
+
+        # String shorthand + feature emphasis
+        MMRSpec(formula='win_rate_adjusted', win_rate_column='Win%',
+                feature_weights={'KDR': 2.0})
+
+        # Fully configured instance
+        MMRSpec(formula=EloStyleFormula(mmr_base=1500, k_factor=32),
+                default_team_size=5, default_game_team_size=2)
+
+        # Composite blend — still works as spec.formula
+        MMRSpec(formula=CompositeFormula([
+            (WeightedStrengthFormula(mmr_max=3000), 0.7),
+            (WinRateAdjustedFormula(), 0.3),
+        ]))
+
+        # Custom registered formula
+        register_mmr_formula("glicko", GlickoFormula)
+        MMRSpec(formula="glicko")
+    """
+    formula: MMRFormulaLike = "weighted_strength"
+    feature_weights: Optional[Dict[str, float]] = None
+    win_rate_column: str = "Win Rate"
+    default_team_size: int = 1
+    default_game_team_size: int = 2
+    team_aggregation: Literal["mean", "sum", "min", "max", "median"] = "mean"
+    mmr_floor: Optional[float] = None
+    mmr_ceil: Optional[float] = None
+    entity_pool: Optional[List[str]] = None
 
 
 @dataclass
@@ -269,6 +931,467 @@ class Matchmaker:
             'feature_weights': {h: float(w) for h, w in zip(analyzer.headers, weight_vector)},
             'metric': spec.metric,
         }
+
+    # ------------------------------------------------------------------
+    # MMR API
+    # ------------------------------------------------------------------
+
+    def compute_mmr(
+        self,
+        spec: MMRSpec,
+        matchmake_results: Optional[Dict] = None,
+        *,
+        formula: MMRFormulaLike = None,
+    ) -> Dict:
+        """
+        Compute MMR for every player (and optionally every team) in the pool.
+
+        Player MMR is derived from their normalized feature vector via the
+        chosen formula.  The formula is resolved in this priority order:
+
+        1. The ``formula=`` keyword argument (highest priority) — a string
+           shorthand from :data:`MMR_FORMULAS`, an :class:`MMRFormula`
+           instance, or ``None`` to fall through to the spec.
+        2. ``spec.formula`` (the :class:`MMRSpec` default).
+
+        This mirrors how ``metric='euclidean'`` works on comparison methods —
+        a plain string is sufficient::
+
+            mm.compute_mmr(spec, formula='elo_style')
+            mm.compute_mmr(spec, formula='win_rate_adjusted')
+            mm.compute_mmr(spec, formula=CompositeFormula([...]))
+
+        Args:
+            spec: :class:`MMRSpec` controlling weights, clamping, pool, etc.
+            matchmake_results: Optional output from :meth:`matchmake`.  When
+                provided, team-aware context (team size, teams per game) is
+                read from it and team MMRs are reported.
+            formula: Optional override for ``spec.formula``.  Accepts any
+                string registered in :data:`MMR_FORMULAS`, an
+                :class:`MMRFormula` instance, or ``None`` (uses spec).
+
+        Returns:
+            Dictionary with:
+
+            - ``formula`` – name of the formula used
+            - ``player_mmr`` – ``{player_name: mmr_value}``
+            - ``player_rank`` – players sorted best-first
+            - ``team_mmr`` – ``{team_id: mmr_value}`` (if matchmake_results supplied)
+            - ``team_rank`` – teams sorted best-first (if supplied)
+            - ``mmr_stats`` – min / max / mean / std / median across all players
+            - ``spec_echo`` – parameters used
+        """
+        analyzer = self.analyzer
+
+        if not analyzer.normalized_data:
+            raise ValueError(
+                "No normalized data. Call analyzer.normalize_all_data() first."
+            )
+
+        # --- Resolve the formula (inline arg overrides spec) ---------------
+        effective_formula = formula if formula is not None else spec.formula
+        resolved = resolve_mmr_formula(
+            effective_formula,
+            feature_weights=spec.feature_weights,
+            win_rate_column=spec.win_rate_column,
+        )
+        # shadow local name to avoid confusion below
+        formula = resolved  # type: ignore[assignment]
+
+        # --- Determine entity pool -----------------------------------------
+        if spec.entity_pool is not None:
+            pool = list(spec.entity_pool)
+            missing = [n for n in pool if n not in analyzer.normalized_data]
+            if missing:
+                raise ValueError(f"MMR entity pool contains unknown entities: {missing}")
+        else:
+            pool = list(analyzer.normalized_data.keys())
+
+        headers = analyzer.headers
+
+        # --- Build player → (team_id, team_size, game_team_size) lookup ----
+        player_ctx: Dict[str, Tuple[Optional[int], int, int]] = {}
+        if matchmake_results:
+            teams_map = matchmake_results.get("teams", {})
+            team_stats_map = matchmake_results.get("team_stats", {})
+            # Infer game_team_size from matchup spec if embedded, else default
+            matchup_spec_echo = matchmake_results.get("_matchup_spec", {})
+            game_team_size_default = matchup_spec_echo.get(
+                "teams_per_game", spec.default_game_team_size
+            )
+            for tid, members in teams_map.items():
+                ts = len(members)
+                for m in members:
+                    player_ctx[m] = (tid, ts, game_team_size_default)
+        for name in pool:
+            if name not in player_ctx:
+                player_ctx[name] = (None, spec.default_team_size, spec.default_game_team_size)
+
+        # --- Compute per-player MMR -----------------------------------------
+        player_mmr: Dict[str, float] = {}
+        for name in pool:
+            fv = np.array(analyzer.normalized_data[name], dtype=float)
+            _, ts, gts = player_ctx[name]
+            mmr_val = formula.player_mmr(
+                fv, headers,
+                team_size=ts,
+                game_team_size=gts,
+                player_name=name,
+            )
+            # Clamp
+            if spec.mmr_floor is not None:
+                mmr_val = max(mmr_val, spec.mmr_floor)
+            if spec.mmr_ceil is not None:
+                mmr_val = min(mmr_val, spec.mmr_ceil)
+            player_mmr[name] = float(mmr_val)
+
+        # --- Rank players -----------------------------------------------------
+        player_rank = sorted(player_mmr.items(), key=lambda x: x[1], reverse=True)
+
+        # --- Compute per-team MMR (if matchmake_results supplied) -----------
+        team_mmr: Dict[int, float] = {}
+        team_rank: List[Tuple[int, float]] = []
+        if matchmake_results:
+            teams_map = matchmake_results.get("teams", {})
+            agg = spec.team_aggregation
+            for tid, members in teams_map.items():
+                p_mmrs = [player_mmr[m] for m in members if m in player_mmr]
+                if not p_mmrs:
+                    team_mmr[tid] = 0.0
+                    continue
+                if agg == "mean":
+                    t_mmr = float(np.mean(p_mmrs))
+                elif agg == "sum":
+                    t_mmr = float(np.sum(p_mmrs))
+                elif agg == "min":
+                    t_mmr = float(np.min(p_mmrs))
+                elif agg == "max":
+                    t_mmr = float(np.max(p_mmrs))
+                elif agg == "median":
+                    t_mmr = float(np.median(p_mmrs))
+                else:
+                    t_mmr = formula.team_mmr(p_mmrs)
+                if spec.mmr_floor is not None:
+                    t_mmr = max(t_mmr, spec.mmr_floor)
+                if spec.mmr_ceil is not None:
+                    t_mmr = min(t_mmr, spec.mmr_ceil)
+                team_mmr[tid] = float(t_mmr)
+            team_rank = sorted(team_mmr.items(), key=lambda x: x[1], reverse=True)
+
+        # --- Summary stats ---------------------------------------------------
+        all_mmr_vals = list(player_mmr.values())
+        mmr_stats = {
+            "min": float(np.min(all_mmr_vals)) if all_mmr_vals else 0.0,
+            "max": float(np.max(all_mmr_vals)) if all_mmr_vals else 0.0,
+            "mean": float(np.mean(all_mmr_vals)) if all_mmr_vals else 0.0,
+            "std": float(np.std(all_mmr_vals)) if all_mmr_vals else 0.0,
+            "median": float(np.median(all_mmr_vals)) if all_mmr_vals else 0.0,
+        }
+
+        # --- Console output --------------------------------------------------
+        print(f"\n{'=' * 80}")
+        print("MMR RESULTS")
+        print(f"{'=' * 80}")
+        print(f"  Formula          : {formula.name}")
+        print(f"  Players          : {len(player_mmr)}")
+        print(f"  MMR range        : {mmr_stats['min']:.1f} – {mmr_stats['max']:.1f}")
+        print(f"  MMR mean ± std   : {mmr_stats['mean']:.1f} ± {mmr_stats['std']:.1f}")
+        print(f"  Team aggregation : {spec.team_aggregation}")
+
+        print("\n  Player Rankings:")
+        for rank_pos, (pname, pmmr) in enumerate(player_rank, 1):
+            tid_str = ""
+            if pname in player_ctx and player_ctx[pname][0] is not None:
+                tid_str = f"  [Team {player_ctx[pname][0]}]"
+            print(f"    #{rank_pos:>3}  {pname:<30} MMR={pmmr:>8.1f}{tid_str}")
+
+        if team_rank:
+            print("\n  Team Rankings:")
+            for rank_pos, (tid, tmmr) in enumerate(team_rank, 1):
+                members = matchmake_results["teams"].get(tid, [])
+                print(
+                    f"    #{rank_pos}  Team {tid:<4} MMR={tmmr:>8.1f}"
+                    f"  ({', '.join(members)})"
+                )
+
+        return {
+            "formula": formula.name,
+            "player_mmr": player_mmr,
+            "player_rank": player_rank,
+            "team_mmr": team_mmr,
+            "team_rank": team_rank,
+            "mmr_stats": mmr_stats,
+            "spec_echo": {
+                "formula": formula.name,
+                "team_aggregation": spec.team_aggregation,
+                "default_team_size": spec.default_team_size,
+                "default_game_team_size": spec.default_game_team_size,
+                "mmr_floor": spec.mmr_floor,
+                "mmr_ceil": spec.mmr_ceil,
+            },
+        }
+
+    def update_mmr_from_outcome(
+        self,
+        mmr_results: Dict,
+        winning_team_id: int,
+        losing_team_ids: List[int],
+        matchmake_results: Dict,
+        k_factor: float = 32.0,
+        draw: bool = False,
+        *,
+        formula: MMRFormulaLike = None,
+    ) -> Dict:
+        """
+        Apply an Elo-style post-game MMR adjustment to team and player ratings.
+
+        The expected win probability for a team is calculated with the
+        standard Elo formula::
+
+            E_A = 1 / (1 + 10 ** ((MMR_B - MMR_A) / 400))
+
+        Each team's MMR is then updated by ``K × (S − E)``, and all player
+        MMRs within a team are shifted by the same absolute delta.
+
+        Supports any number of losing teams (the winner is compared against
+        the average MMR of all losers).
+
+        The optional ``formula=`` parameter accepts the same string shorthands
+        as :meth:`compute_mmr` (see :data:`MMR_FORMULAS`).  It is stored in
+        ``last_update["formula"]`` for auditability but does **not** recompute
+        ratings — it only records which formula the update was associated with.
+
+        Args:
+            mmr_results: Output from :meth:`compute_mmr`.
+            winning_team_id: Team id of the winner.
+            losing_team_ids: Team ids of all losing teams.
+            matchmake_results: Output from :meth:`matchmake` (for
+                team membership lookup).
+            k_factor: Elo K-factor (default 32).  Higher = faster rating
+                movement.
+            draw: If ``True``, treat the outcome as a draw (S = 0.5 for all).
+            formula: Optional formula name or instance for audit logging.
+                Defaults to the formula recorded in *mmr_results*.
+
+        Returns:
+            Updated ``mmr_results`` dict (a **new** dict; the original is not
+            mutated) with the same structure plus a ``"last_update"`` key
+            summarising the deltas applied.
+        """
+        import copy
+        updated = copy.deepcopy(mmr_results)
+
+        team_mmr = updated["team_mmr"]
+        player_mmr = updated["player_mmr"]
+        teams_map = matchmake_results.get("teams", {})
+
+        if winning_team_id not in team_mmr:
+            raise ValueError(f"Winning team id {winning_team_id} not found in mmr_results.")
+        missing_losers = [t for t in losing_team_ids if t not in team_mmr]
+        if missing_losers:
+            raise ValueError(f"Losing team ids not found in mmr_results: {missing_losers}")
+
+        mmr_winner = team_mmr[winning_team_id]
+        mmr_loser_avg = float(np.mean([team_mmr[t] for t in losing_team_ids]))
+
+        def elo_expected(rating_a: float, rating_b: float) -> float:
+            return 1.0 / (1.0 + 10.0 ** ((rating_b - rating_a) / 400.0))
+
+        deltas: Dict[int, float] = {}
+
+        if draw:
+            s_winner, s_loser = 0.5, 0.5
+        else:
+            s_winner, s_loser = 1.0, 0.0
+
+        # Winner update
+        e_win = elo_expected(mmr_winner, mmr_loser_avg)
+        delta_win = k_factor * (s_winner - e_win)
+        team_mmr[winning_team_id] = float(mmr_winner + delta_win)
+        deltas[winning_team_id] = float(delta_win)
+        for m in teams_map.get(winning_team_id, []):
+            if m in player_mmr:
+                player_mmr[m] = float(player_mmr[m] + delta_win)
+
+        # Loser(s) update
+        for tid in losing_team_ids:
+            mmr_t = team_mmr[tid]
+            e_lose = elo_expected(mmr_t, mmr_winner)
+            delta_lose = k_factor * (s_loser - e_lose)
+            team_mmr[tid] = float(mmr_t + delta_lose)
+            deltas[tid] = float(delta_lose)
+            for m in teams_map.get(tid, []):
+                if m in player_mmr:
+                    player_mmr[m] = float(player_mmr[m] + delta_lose)
+
+        # Re-rank
+        updated["player_rank"] = sorted(
+            player_mmr.items(), key=lambda x: x[1], reverse=True
+        )
+        updated["team_rank"] = sorted(
+            team_mmr.items(), key=lambda x: x[1], reverse=True
+        )
+        # Refresh stats
+        vals = list(player_mmr.values())
+        updated["mmr_stats"] = {
+            "min": float(np.min(vals)),
+            "max": float(np.max(vals)),
+            "mean": float(np.mean(vals)),
+            "std": float(np.std(vals)),
+            "median": float(np.median(vals)),
+        }
+        # Resolve formula name for audit trail (never re-computes ratings)
+        _audit_formula_name: str
+        if formula is not None:
+            try:
+                _audit_formula_name = resolve_mmr_formula(formula).name
+            except (ValueError, TypeError):
+                _audit_formula_name = str(formula)
+        else:
+            _audit_formula_name = mmr_results.get("formula", "unknown")
+
+        updated["last_update"] = {
+            "k_factor": k_factor,
+            "draw": draw,
+            "winning_team": winning_team_id,
+            "losing_teams": losing_team_ids,
+            "deltas": deltas,
+            "formula": _audit_formula_name,
+        }
+
+        # Console output
+        print(f"\n{'=' * 80}")
+        print("MMR UPDATE (Elo-style)")
+        print(f"{'=' * 80}")
+        outcome_str = "DRAW" if draw else "WIN"
+        print(f"  Outcome : {outcome_str}")
+        print(f"  K-factor: {k_factor}")
+        for tid, delta in deltas.items():
+            sign = "+" if delta >= 0 else ""
+            members = teams_map.get(tid, [])
+            print(
+                f"  Team {tid}: {sign}{delta:+.1f}  →  {team_mmr[tid]:.1f}"
+                f"  ({', '.join(members)})"
+            )
+
+        return updated
+
+    def export_mmr(
+        self,
+        mmr_results: Dict,
+        filename: str = "mmr_results.json",
+    ):
+        """
+        Export MMR results to a JSON file.
+
+        Args:
+            mmr_results: Output dict from :meth:`compute_mmr` (or
+                :meth:`update_mmr_from_outcome`).
+            filename: Destination file path.
+        """
+        export_data = {
+            "formula": mmr_results.get("formula", ""),
+            "mmr_stats": mmr_results.get("mmr_stats", {}),
+            "spec_echo": mmr_results.get("spec_echo", {}),
+            "player_mmr": mmr_results.get("player_mmr", {}),
+            "player_rank": [
+                {"rank": i + 1, "player": name, "mmr": mmr}
+                for i, (name, mmr) in enumerate(mmr_results.get("player_rank", []))
+            ],
+            "team_mmr": {
+                str(tid): mmr for tid, mmr in mmr_results.get("team_mmr", {}).items()
+            },
+            "team_rank": [
+                {"rank": i + 1, "team_id": tid, "mmr": mmr}
+                for i, (tid, mmr) in enumerate(mmr_results.get("team_rank", []))
+            ],
+        }
+        if "last_update" in mmr_results:
+            lu = mmr_results["last_update"]
+            export_data["last_update"] = {
+                **lu,
+                "deltas": {str(k): v for k, v in lu.get("deltas", {}).items()},
+            }
+        with open(filename, "w", encoding="utf8") as f:
+            json.dump(export_data, f, indent=2)
+        print(f"\n✓ MMR results exported to {filename}")
+
+    def plot_mmr(
+        self,
+        mmr_results: Dict,
+        top_n: int = 20,
+        title: str = "Player MMR Rankings",
+        save_path: Optional[str] = None,
+        show: bool = True,
+        color_by_team: bool = True,
+        matchmake_results: Optional[Dict] = None,
+    ):
+        """
+        Bar chart of player MMR rankings.
+
+        Args:
+            mmr_results: Output from :meth:`compute_mmr`.
+            top_n: Maximum number of players to display (default 20).
+            title: Chart title.
+            save_path: Optional path to save a PNG.
+            show: Whether to display the chart interactively.
+            color_by_team: If ``True`` and *matchmake_results* is provided,
+                bars are colored by team membership.
+            matchmake_results: Passed to enable team-color mode.
+        """
+        player_rank = mmr_results.get("player_rank", [])
+        if not player_rank:
+            print("No MMR data to plot.")
+            return
+
+        display = player_rank[:top_n]
+        names = [n for n, _ in display]
+        values = [v for _, v in display]
+
+        # Build team color map
+        bar_colors = None
+        if color_by_team and matchmake_results is not None:
+            teams_map = matchmake_results.get("teams", {})
+            player_to_team: Dict[str, int] = {}
+            for tid, members in teams_map.items():
+                for m in members:
+                    player_to_team[m] = tid
+            unique_teams = sorted({player_to_team.get(n, 0) for n in names})
+            palette = self._generate_distinct_colors(len(unique_teams))
+            team_color_map = {tid: palette[i] for i, tid in enumerate(unique_teams)}
+            bar_colors = [team_color_map.get(player_to_team.get(n, 0), "#aaaaaa") for n in names]
+
+        fig, ax = plt.subplots(figsize=(max(10, len(names) * 0.55), 6))
+        x = np.arange(len(names))
+        ax.bar(x, values, color=bar_colors or "#4c72b0", edgecolor="white", linewidth=0.5)
+        ax.set_xticks(x)
+        ax.set_xticklabels(names, rotation=45, ha="right", fontsize=9)
+        ax.set_ylabel("MMR")
+        ax.set_title(f"{title}  [{mmr_results.get('formula', '')}]")
+
+        # Annotate bars
+        for xi, val in zip(x, values):
+            ax.text(xi, val + (max(values) - min(values)) * 0.01, f"{val:.0f}",
+                    ha="center", va="bottom", fontsize=7)
+
+        # Legend for teams
+        if color_by_team and matchmake_results is not None and bar_colors:
+            from matplotlib.patches import Patch
+            legend_elements = [
+                Patch(facecolor=team_color_map[tid], label=f"Team {tid}")
+                for tid in unique_teams
+            ]
+            ax.legend(handles=legend_elements, title="Team",
+                      bbox_to_anchor=(1.01, 1), loc="upper left")
+
+        plt.tight_layout()
+        if save_path:
+            plt.savefig(save_path, dpi=300, bbox_inches="tight")
+            print(f"✓ Saved MMR chart to {save_path}")
+        if show:
+            plt.show()
+        else:
+            plt.close()
 
     def export_results(self, results: Dict, filename: str = "matchmake_results.json"):
         """Export matchmaking results to a JSON file.
@@ -629,6 +1752,978 @@ class Matchmaker:
             save_path=by_team_path,
             group_by='team',
             show=show,
+        )
+
+    # ------------------------------------------------------------------
+    # Compare & find-similar API
+    # ------------------------------------------------------------------
+
+    def compare_teams(
+            self,
+            team_id_a: int,
+            team_id_b: int,
+            results: Dict,
+            top_n_features: int = 10,
+            metric: str = 'euclidean',
+    ) -> Dict:
+        """
+        Compare two teams from a :meth:`matchmake` result by their centroid vectors.
+
+        Mirrors :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.compare_entities`
+        but operates on team centroids rather than individual entity vectors.
+
+        Args:
+            team_id_a: ID of the first team (key in ``results['teams']``).
+            team_id_b: ID of the second team.
+            results: Output dict from :meth:`matchmake`.
+            top_n_features: Number of top features to highlight.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            Dictionary with:
+
+            - ``team_a`` / ``team_b`` – team ids
+            - ``metric`` – metric used
+            - ``overall_score`` – similarity or distance between centroids
+            - ``euclidean`` – euclidean distance (always computed)
+            - ``centroid_a`` / ``centroid_b`` – raw centroid vectors
+            - ``strength_a`` / ``strength_b`` – L2 norms of centroids
+            - ``cohesion_a`` / ``cohesion_b`` – internal cohesion scores
+            - ``per_feature_diffs`` – all features sorted by |Δ| descending
+            - ``top_feature_diffs`` – top N most differing features
+            - ``top_feature_similar`` – top N most similar features
+            - ``per_feature_contribs`` – per-feature contributions to score
+            - ``top_contribs`` – top N contributors
+            - ``category_scores`` – per-category scores (if categories defined)
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id_a not in team_stats:
+            raise ValueError(f"Team id {team_id_a} not found in results.")
+        if team_id_b not in team_stats:
+            raise ValueError(f"Team id {team_id_b} not found in results.")
+
+        analyzer = self.analyzer
+        names_a = results['teams'][team_id_a]
+        names_b = results['teams'][team_id_b]
+
+        vec_a = np.array(team_stats[team_id_a]['centroid'], dtype=float)
+        vec_b = np.array(team_stats[team_id_b]['centroid'], dtype=float)
+        norm_a = float(np.linalg.norm(vec_a))
+        norm_b = float(np.linalg.norm(vec_b))
+
+        # Overall score
+        if metric == 'cosine':
+            overall_score = float(np.dot(vec_a, vec_b) / (norm_a * norm_b)) \
+                if norm_a > 0 and norm_b > 0 else 0.0
+        elif metric == 'euclidean':
+            overall_score = float(np.linalg.norm(vec_a - vec_b))
+        else:  # partwise
+            overall_score = float(sum(abs(vec_a[i] - vec_b[i]) for i in range(len(vec_a))))
+
+        euclidean = float(np.linalg.norm(vec_a - vec_b))
+
+        # Per-feature diffs
+        per_feature = []
+        for i, feat in enumerate(analyzer.headers):
+            a_val = float(vec_a[i])
+            b_val = float(vec_b[i])
+            diff = abs(a_val - b_val)
+            per_feature.append((feat, a_val, b_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_a * norm_b if norm_a > 0 and norm_b > 0 else 1.0
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_a[i] * vec_b[i]) / denom
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+        elif metric == 'euclidean':
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_a[i] - vec_b[i]) ** 2
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+        else:  # partwise
+            for i, feat in enumerate(analyzer.headers):
+                contrib = abs(vec_a[i] - vec_b[i])
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores
+        category_scores = {}
+        if analyzer.has_categories:
+            for cat, cat_data in analyzer.category_normalized_data.items():
+                vecs_a = [np.array(cat_data[m], dtype=float) for m in names_a if m in cat_data]
+                vecs_b = [np.array(cat_data[m], dtype=float) for m in names_b if m in cat_data]
+                if not vecs_a or not vecs_b:
+                    category_scores[cat] = None
+                    continue
+                ca = np.mean(vecs_a, axis=0)
+                cb = np.mean(vecs_b, axis=0)
+                na, nb = np.linalg.norm(ca), np.linalg.norm(cb)
+                if metric == 'cosine':
+                    cat_score = float(np.dot(ca, cb) / (na * nb)) if na > 0 and nb > 0 else 0.0
+                elif metric == 'euclidean':
+                    cat_score = float(np.linalg.norm(ca - cb))
+                else:
+                    cat_score = float(sum(abs(ca[i] - cb[i]) for i in range(len(ca))))
+                category_scores[cat] = cat_score
+
+        # Console output
+        if metric == 'cosine':
+            score_label, contrib_label, better_label = 'cosine similarity', 'contribution to cosine', 'higher'
+        elif metric == 'euclidean':
+            score_label, contrib_label, better_label = 'euclidean distance', 'squared difference', 'lower'
+        else:
+            score_label, contrib_label, better_label = 'partwise distance', 'partwise difference', 'lower'
+
+        lines = [
+            f"\n{'=' * 80}",
+            f"COMPARE TEAMS: Team {team_id_a} ⇄ Team {team_id_b}  [metric: {metric}]",
+            f"{'=' * 80}",
+            f"  Team {team_id_a} members : {', '.join(names_a)}",
+            f"  Team {team_id_b} members : {', '.join(names_b)}",
+            f"  Overall {score_label} = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance        = {euclidean:.4f}")
+        lines += [
+            f"  Strength  Team {team_id_a}={team_stats[team_id_a]['strength']:.4f}  "
+            f"Team {team_id_b}={team_stats[team_id_b]['strength']:.4f}",
+            f"  Cohesion  Team {team_id_a}={team_stats[team_id_a]['internal_cohesion']:.4f}  "
+            f"Team {team_id_b}={team_stats[team_id_b]['internal_cohesion']:.4f}",
+            "  Top differing features (biggest Δ):",
+        ]
+        for feat, av, bv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features (smallest Δ):")
+        for feat, av, bv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, av, bv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+        print("\n".join(lines))
+
+        return {
+            'team_a': team_id_a,
+            'team_b': team_id_b,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'centroid_a': vec_a.tolist(),
+            'centroid_b': vec_b.tolist(),
+            'strength_a': team_stats[team_id_a]['strength'],
+            'strength_b': team_stats[team_id_b]['strength'],
+            'cohesion_a': team_stats[team_id_a]['internal_cohesion'],
+            'cohesion_b': team_stats[team_id_b]['internal_cohesion'],
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+        }
+
+    def compare_team_to_group(
+            self,
+            team_id: int,
+            group_team_ids: List[int],
+            results: Dict,
+            top_n_features: int = 10,
+            metric: str = 'euclidean',
+    ) -> Dict:
+        """
+        Compare one team's centroid against the super-centroid of a group of teams.
+
+        Mirrors
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.compare_entity_to_group`
+        at the team level.
+
+        Args:
+            team_id: ID of the team to compare.
+            group_team_ids: IDs of teams that form the reference group.
+            results: Output dict from :meth:`matchmake`.
+            top_n_features: Number of top features to highlight.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            Dictionary with:
+
+            - ``team`` – the queried team id
+            - ``group`` – list of team ids in the reference group
+            - ``metric`` – metric used
+            - ``overall_score`` – similarity/distance to group centroid
+            - ``euclidean`` – euclidean distance (always computed)
+            - ``team_centroid`` – centroid of the queried team
+            - ``group_centroid`` – super-centroid of the reference group
+            - ``neighbor_rank`` – rank of the team among all teams vs. group centroid
+            - ``per_feature_diffs``, ``top_feature_diffs``, ``top_feature_similar``
+            - ``per_feature_contribs``, ``top_contribs``
+            - ``category_scores``
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id not in team_stats:
+            raise ValueError(f"Team id {team_id} not found in results.")
+        missing = [t for t in group_team_ids if t not in team_stats]
+        if missing:
+            raise ValueError(f"Group team ids not found in results: {missing}")
+
+        analyzer = self.analyzer
+
+        vec_team = np.array(team_stats[team_id]['centroid'], dtype=float)
+
+        # Build group super-centroid (exclude the query team itself)
+        group_for_centroid = [t for t in group_team_ids if t != team_id]
+        if not group_for_centroid:
+            raise ValueError("Group is empty after excluding the target team itself.")
+
+        group_centroids = np.array(
+            [team_stats[t]['centroid'] for t in group_for_centroid], dtype=float
+        )
+        group_centroid = np.mean(group_centroids, axis=0)
+
+        norm_t = float(np.linalg.norm(vec_team))
+        norm_g = float(np.linalg.norm(group_centroid))
+
+        if metric == 'cosine':
+            overall_score = float(np.dot(vec_team, group_centroid) / (norm_t * norm_g)) \
+                if norm_t > 0 and norm_g > 0 else 0.0
+        elif metric == 'euclidean':
+            overall_score = float(np.linalg.norm(vec_team - group_centroid))
+        else:
+            overall_score = float(sum(abs(vec_team[i] - group_centroid[i]) for i in range(len(vec_team))))
+
+        euclidean = float(np.linalg.norm(vec_team - group_centroid))
+
+        # Per-feature diffs
+        per_feature = []
+        for i, feat in enumerate(analyzer.headers):
+            t_val = float(vec_team[i])
+            g_val = float(group_centroid[i])
+            diff = abs(t_val - g_val)
+            per_feature.append((feat, t_val, g_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_t * norm_g if norm_t > 0 and norm_g > 0 else 1.0
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_team[i] * group_centroid[i]) / denom
+                per_feature_contribs.append((feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+        elif metric == 'euclidean':
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_team[i] - group_centroid[i]) ** 2
+                per_feature_contribs.append((feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+        else:
+            for i, feat in enumerate(analyzer.headers):
+                contrib = abs(vec_team[i] - group_centroid[i])
+                per_feature_contribs.append((feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores
+        category_scores = {}
+        if analyzer.has_categories:
+            for cat, cat_data in analyzer.category_normalized_data.items():
+                t_members = results['teams'][team_id]
+                group_members = [m for t in group_for_centroid for m in results['teams'][t]]
+                vecs_t = [np.array(cat_data[m], dtype=float) for m in t_members if m in cat_data]
+                vecs_g = [np.array(cat_data[m], dtype=float) for m in group_members if m in cat_data]
+                if not vecs_t or not vecs_g:
+                    category_scores[cat] = None
+                    continue
+                ct = np.mean(vecs_t, axis=0)
+                cg = np.mean(vecs_g, axis=0)
+                nt, ng = np.linalg.norm(ct), np.linalg.norm(cg)
+                if metric == 'cosine':
+                    cat_score = float(np.dot(ct, cg) / (nt * ng)) if nt > 0 and ng > 0 else 0.0
+                elif metric == 'euclidean':
+                    cat_score = float(np.linalg.norm(ct - cg))
+                else:
+                    cat_score = float(sum(abs(ct[i] - cg[i]) for i in range(len(ct))))
+                category_scores[cat] = cat_score
+
+        # Neighbor rank among all teams vs. group centroid
+        all_team_ids = sorted(results['teams'].keys())
+        sims = []
+        for tid in all_team_ids:
+            v = np.array(team_stats[tid]['centroid'], dtype=float)
+            nv = float(np.linalg.norm(v))
+            if metric == 'cosine':
+                s = float(np.dot(group_centroid, v) / (norm_g * nv)) if norm_g > 0 and nv > 0 else 0.0
+            elif metric == 'euclidean':
+                s = float(np.linalg.norm(group_centroid - v))
+            else:
+                s = float(sum(abs(group_centroid[i] - v[i]) for i in range(len(group_centroid))))
+            sims.append((tid, s))
+
+        sims.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
+        rank = next((i for i, (tid, _) in enumerate(sims, start=1) if tid == team_id), None)
+
+        if metric == 'cosine':
+            score_label, contrib_label, better_label = 'cosine similarity', 'contribution to cosine', 'higher'
+        elif metric == 'euclidean':
+            score_label, contrib_label, better_label = 'euclidean distance', 'squared difference', 'lower'
+        else:
+            score_label, contrib_label, better_label = 'partwise distance', 'partwise difference', 'lower'
+
+        lines = [
+            f"\n{'=' * 80}",
+            f"COMPARE TEAM {team_id} ⇄ GROUP {group_for_centroid}  [metric: {metric}]",
+            f"{'=' * 80}",
+            f"  Team {team_id} members : {', '.join(results['teams'][team_id])}",
+            f"  Group teams centroid built from: {group_for_centroid}",
+            f"  Overall {score_label} to group centroid = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance                       = {euclidean:.4f}")
+        if rank is not None:
+            lines.append(
+                f"  Team {team_id} ranks #{rank} ({better_label} is closer) "
+                f"to the group centroid out of {len(sims)} teams"
+            )
+        lines.append("  Top differing features vs. group centroid:")
+        for feat, tv, gv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: team={tv:.4f}, group={gv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features vs. group centroid (smallest Δ):")
+        for feat, tv, gv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: team={tv:.4f}, group={gv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, tv, gv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (team={tv:.4f}, group={gv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+        print("\n".join(lines))
+
+        return {
+            'team': team_id,
+            'group': group_for_centroid,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'team_centroid': vec_team.tolist(),
+            'group_centroid': group_centroid.tolist(),
+            'neighbor_rank': rank,
+            'total_teams_compared': len(sims),
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+        }
+
+    def find_similar_teams(
+            self,
+            team_id: int,
+            results: Dict,
+            top_n: int = 3,
+            metric: str = 'euclidean',
+    ) -> List[Tuple[int, float]]:
+        """
+        Find the most similar teams to a given team by centroid distance.
+
+        Mirrors
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.find_similar_entities`
+        at the team level.
+
+        Args:
+            team_id: ID of the query team.
+            results: Output dict from :meth:`matchmake`.
+            top_n: Number of similar teams to return.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            List of ``(other_team_id, score)`` tuples, ordered best-first
+            (highest cosine similarity, or lowest distance).
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id not in team_stats:
+            raise ValueError(f"Team id {team_id} not found in results.")
+
+        target = np.array(team_stats[team_id]['centroid'], dtype=float)
+        norm_target = float(np.linalg.norm(target))
+
+        if metric == 'cosine':
+            label = 'most similar (by cosine similarity; higher is better)'
+        elif metric == 'euclidean':
+            label = 'closest (by euclidean distance; lower is better)'
+        else:
+            label = 'closest (by partwise distance; lower is better)'
+
+        print(f"\nFinding teams similar to Team {team_id} ({metric}):")
+
+        scores = []
+        for tid, stats in team_stats.items():
+            if tid == team_id:
+                continue
+            vec = np.array(stats['centroid'], dtype=float)
+            nv = float(np.linalg.norm(vec))
+            if metric == 'cosine':
+                score = float(np.dot(target, vec) / (norm_target * nv)) \
+                    if norm_target > 0 and nv > 0 else 0.0
+            elif metric == 'euclidean':
+                score = float(np.linalg.norm(target - vec))
+            else:
+                score = float(sum(abs(target[i] - vec[i]) for i in range(len(target))))
+            scores.append((tid, score))
+
+        scores.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
+
+        print(f"  Top {min(top_n, len(scores))} {label}:")
+        for i, (tid, score) in enumerate(scores[:top_n], 1):
+            members_str = ', '.join(results['teams'][tid])
+            print(f"    {i}. Team {tid} (score={score:.4f}): {members_str}")
+
+        return scores[:top_n]
+
+    def find_similar_entities(
+            self,
+            entity_name: str,
+            top_n: int = 5,
+            use_category: Optional[str] = None,
+            metric: str = 'cosine',
+    ) -> List[Tuple[str, float]]:
+        """
+        Find the most similar entities to a given entity using the underlying analyzer.
+
+        Delegates directly to
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.find_similar_entities`
+        so callers can query entity-level similarity without leaving the
+        :class:`Matchmaker` API.
+
+        Args:
+            entity_name: Name of the entity to compare.
+            top_n: Number of similar entities to return.
+            use_category: If set, compare only on this category's features.
+            metric: ``'cosine'`` (default), ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            List of ``(name, score)`` tuples ordered best-first.
+        """
+        return self.analyzer.find_similar_entities(
+            entity_name,
+            top_n=top_n,
+            use_category=use_category,
+            metric=metric,
+        )
+
+    # ------------------------------------------------------------------
+    # Compare & find-similar API
+    # ------------------------------------------------------------------
+
+    def compare_teams(
+            self,
+            team_id_a: int,
+            team_id_b: int,
+            results: Dict,
+            top_n_features: int = 10,
+            metric: str = 'euclidean',
+    ) -> Dict:
+        """
+        Compare two teams from a :meth:`matchmake` result by their centroid vectors.
+
+        Mirrors :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.compare_entities`
+        but operates on team centroids rather than individual entity vectors.
+
+        Args:
+            team_id_a: ID of the first team (key in ``results['teams']``).
+            team_id_b: ID of the second team.
+            results: Output dict from :meth:`matchmake`.
+            top_n_features: Number of top features to highlight.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            Dictionary with:
+
+            - ``team_a`` / ``team_b`` – team ids
+            - ``metric`` – metric used
+            - ``overall_score`` – similarity or distance between centroids
+            - ``euclidean`` – euclidean distance (always computed)
+            - ``centroid_a`` / ``centroid_b`` – raw centroid vectors
+            - ``strength_a`` / ``strength_b`` – L2 norms of centroids
+            - ``cohesion_a`` / ``cohesion_b`` – internal cohesion scores
+            - ``per_feature_diffs`` – all features sorted by |Δ| descending
+            - ``top_feature_diffs`` – top N most differing features
+            - ``top_feature_similar`` – top N most similar features
+            - ``per_feature_contribs`` – per-feature contributions to score
+            - ``top_contribs`` – top N contributors
+            - ``category_scores`` – per-category scores (if categories defined)
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id_a not in team_stats:
+            raise ValueError(f"Team id {team_id_a} not found in results.")
+        if team_id_b not in team_stats:
+            raise ValueError(f"Team id {team_id_b} not found in results.")
+
+        analyzer = self.analyzer
+        names_a = results['teams'][team_id_a]
+        names_b = results['teams'][team_id_b]
+
+        vec_a = np.array(team_stats[team_id_a]['centroid'], dtype=float)
+        vec_b = np.array(team_stats[team_id_b]['centroid'], dtype=float)
+        norm_a = float(np.linalg.norm(vec_a))
+        norm_b = float(np.linalg.norm(vec_b))
+
+        # Overall score
+        if metric == 'cosine':
+            overall_score = float(np.dot(vec_a, vec_b) / (norm_a * norm_b)) \
+                if norm_a > 0 and norm_b > 0 else 0.0
+        elif metric == 'euclidean':
+            overall_score = float(np.linalg.norm(vec_a - vec_b))
+        else:  # partwise
+            overall_score = float(sum(abs(vec_a[i] - vec_b[i]) for i in range(len(vec_a))))
+
+        euclidean = float(np.linalg.norm(vec_a - vec_b))
+
+        # Per-feature diffs
+        per_feature = []
+        for i, feat in enumerate(analyzer.headers):
+            a_val = float(vec_a[i])
+            b_val = float(vec_b[i])
+            diff = abs(a_val - b_val)
+            per_feature.append((feat, a_val, b_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_a * norm_b if norm_a > 0 and norm_b > 0 else 1.0
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_a[i] * vec_b[i]) / denom
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+        elif metric == 'euclidean':
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_a[i] - vec_b[i]) ** 2
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+        else:  # partwise
+            for i, feat in enumerate(analyzer.headers):
+                contrib = abs(vec_a[i] - vec_b[i])
+                per_feature_contribs.append((feat, float(vec_a[i]), float(vec_b[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores
+        category_scores = {}
+        if analyzer.has_categories:
+            for cat, cat_data in analyzer.category_normalized_data.items():
+                vecs_a = [np.array(cat_data[m], dtype=float) for m in names_a if m in cat_data]
+                vecs_b = [np.array(cat_data[m], dtype=float) for m in names_b if m in cat_data]
+                if not vecs_a or not vecs_b:
+                    category_scores[cat] = None
+                    continue
+                ca = np.mean(vecs_a, axis=0)
+                cb = np.mean(vecs_b, axis=0)
+                na, nb = np.linalg.norm(ca), np.linalg.norm(cb)
+                if metric == 'cosine':
+                    cat_score = float(np.dot(ca, cb) / (na * nb)) if na > 0 and nb > 0 else 0.0
+                elif metric == 'euclidean':
+                    cat_score = float(np.linalg.norm(ca - cb))
+                else:
+                    cat_score = float(sum(abs(ca[i] - cb[i]) for i in range(len(ca))))
+                category_scores[cat] = cat_score
+
+        # Console output
+        if metric == 'cosine':
+            score_label, contrib_label = 'cosine similarity', 'contribution to cosine'
+        elif metric == 'euclidean':
+            score_label, contrib_label = 'euclidean distance', 'squared difference'
+        else:
+            score_label, contrib_label = 'partwise distance', 'partwise difference'
+
+        lines = [
+            f"\n{'=' * 80}",
+            f"COMPARE TEAMS: Team {team_id_a} ⇄ Team {team_id_b}  [metric: {metric}]",
+            f"{'=' * 80}",
+            f"  Team {team_id_a} members : {', '.join(names_a)}",
+            f"  Team {team_id_b} members : {', '.join(names_b)}",
+            f"  Overall {score_label} = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance        = {euclidean:.4f}")
+        lines += [
+            f"  Strength  Team {team_id_a}={team_stats[team_id_a]['strength']:.4f}  "
+            f"Team {team_id_b}={team_stats[team_id_b]['strength']:.4f}",
+            f"  Cohesion  Team {team_id_a}={team_stats[team_id_a]['internal_cohesion']:.4f}  "
+            f"Team {team_id_b}={team_stats[team_id_b]['internal_cohesion']:.4f}",
+            "  Top differing features (biggest Δ):",
+        ]
+        for feat, av, bv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features (smallest Δ):")
+        for feat, av, bv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, av, bv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (T{team_id_a}={av:.4f}, T{team_id_b}={bv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+        print("\n".join(lines))
+
+        return {
+            'team_a': team_id_a,
+            'team_b': team_id_b,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'centroid_a': vec_a.tolist(),
+            'centroid_b': vec_b.tolist(),
+            'strength_a': team_stats[team_id_a]['strength'],
+            'strength_b': team_stats[team_id_b]['strength'],
+            'cohesion_a': team_stats[team_id_a]['internal_cohesion'],
+            'cohesion_b': team_stats[team_id_b]['internal_cohesion'],
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+        }
+
+    def compare_team_to_group(
+            self,
+            team_id: int,
+            group_team_ids: List[int],
+            results: Dict,
+            top_n_features: int = 10,
+            metric: str = 'euclidean',
+    ) -> Dict:
+        """
+        Compare one team's centroid against the super-centroid of a group of teams.
+
+        Mirrors
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.compare_entity_to_group`
+        at the team level.
+
+        Args:
+            team_id: ID of the team to compare.
+            group_team_ids: IDs of teams that form the reference group.
+            results: Output dict from :meth:`matchmake`.
+            top_n_features: Number of top features to highlight.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            Dictionary with:
+
+            - ``team`` – the queried team id
+            - ``group`` – list of team ids in the reference group (target excluded)
+            - ``metric`` – metric used
+            - ``overall_score`` – similarity/distance to group centroid
+            - ``euclidean`` – euclidean distance (always computed)
+            - ``team_centroid`` / ``group_centroid`` – centroid vectors
+            - ``neighbor_rank`` – rank of this team among all teams vs. group centroid
+            - ``total_teams_compared`` – total teams ranked
+            - ``per_feature_diffs``, ``top_feature_diffs``, ``top_feature_similar``
+            - ``per_feature_contribs``, ``top_contribs``
+            - ``category_scores``
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id not in team_stats:
+            raise ValueError(f"Team id {team_id} not found in results.")
+        missing = [t for t in group_team_ids if t not in team_stats]
+        if missing:
+            raise ValueError(f"Group team ids not found in results: {missing}")
+
+        analyzer = self.analyzer
+
+        vec_team = np.array(team_stats[team_id]['centroid'], dtype=float)
+
+        # Build group super-centroid (exclude the query team itself)
+        group_for_centroid = [t for t in group_team_ids if t != team_id]
+        if not group_for_centroid:
+            raise ValueError("Group is empty after excluding the target team itself.")
+
+        group_centroids = np.array(
+            [team_stats[t]['centroid'] for t in group_for_centroid], dtype=float
+        )
+        group_centroid = np.mean(group_centroids, axis=0)
+
+        norm_t = float(np.linalg.norm(vec_team))
+        norm_g = float(np.linalg.norm(group_centroid))
+
+        if metric == 'cosine':
+            overall_score = float(np.dot(vec_team, group_centroid) / (norm_t * norm_g)) \
+                if norm_t > 0 and norm_g > 0 else 0.0
+        elif metric == 'euclidean':
+            overall_score = float(np.linalg.norm(vec_team - group_centroid))
+        else:
+            overall_score = float(sum(abs(vec_team[i] - group_centroid[i]) for i in range(len(vec_team))))
+
+        euclidean = float(np.linalg.norm(vec_team - group_centroid))
+
+        # Per-feature diffs
+        per_feature = []
+        for i, feat in enumerate(analyzer.headers):
+            t_val = float(vec_team[i])
+            g_val = float(group_centroid[i])
+            diff = abs(t_val - g_val)
+            per_feature.append((feat, t_val, g_val, diff))
+
+        per_feature.sort(key=lambda x: x[3], reverse=True)
+        top_feature_diffs = per_feature[:top_n_features]
+        top_feature_similar = sorted(per_feature, key=lambda x: x[3])[:top_n_features]
+
+        # Per-feature contributions
+        per_feature_contribs = []
+        if metric == 'cosine':
+            denom = norm_t * norm_g if norm_t > 0 and norm_g > 0 else 1.0
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_team[i] * group_centroid[i]) / denom
+                per_feature_contribs.append(
+                    (feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+        elif metric == 'euclidean':
+            for i, feat in enumerate(analyzer.headers):
+                contrib = (vec_team[i] - group_centroid[i]) ** 2
+                per_feature_contribs.append(
+                    (feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+        else:
+            for i, feat in enumerate(analyzer.headers):
+                contrib = abs(vec_team[i] - group_centroid[i])
+                per_feature_contribs.append(
+                    (feat, float(vec_team[i]), float(group_centroid[i]), float(contrib)))
+
+        per_feature_contribs.sort(key=lambda x: abs(x[3]), reverse=True)
+        top_contribs = per_feature_contribs[:top_n_features]
+
+        # Category-level scores
+        category_scores = {}
+        if analyzer.has_categories:
+            for cat, cat_data in analyzer.category_normalized_data.items():
+                t_members = results['teams'][team_id]
+                group_members = [m for t in group_for_centroid for m in results['teams'][t]]
+                vecs_t = [np.array(cat_data[m], dtype=float) for m in t_members if m in cat_data]
+                vecs_g = [np.array(cat_data[m], dtype=float) for m in group_members if m in cat_data]
+                if not vecs_t or not vecs_g:
+                    category_scores[cat] = None
+                    continue
+                ct = np.mean(vecs_t, axis=0)
+                cg = np.mean(vecs_g, axis=0)
+                nt, ng = np.linalg.norm(ct), np.linalg.norm(cg)
+                if metric == 'cosine':
+                    cat_score = float(np.dot(ct, cg) / (nt * ng)) if nt > 0 and ng > 0 else 0.0
+                elif metric == 'euclidean':
+                    cat_score = float(np.linalg.norm(ct - cg))
+                else:
+                    cat_score = float(sum(abs(ct[i] - cg[i]) for i in range(len(ct))))
+                category_scores[cat] = cat_score
+
+        # Neighbor rank among all teams vs. group centroid
+        all_team_ids = sorted(results['teams'].keys())
+        sims = []
+        for tid in all_team_ids:
+            v = np.array(team_stats[tid]['centroid'], dtype=float)
+            nv = float(np.linalg.norm(v))
+            if metric == 'cosine':
+                s = float(np.dot(group_centroid, v) / (norm_g * nv)) \
+                    if norm_g > 0 and nv > 0 else 0.0
+            elif metric == 'euclidean':
+                s = float(np.linalg.norm(group_centroid - v))
+            else:
+                s = float(sum(abs(group_centroid[i] - v[i]) for i in range(len(group_centroid))))
+            sims.append((tid, s))
+
+        sims.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
+        rank = next((i for i, (tid, _) in enumerate(sims, start=1) if tid == team_id), None)
+
+        if metric == 'cosine':
+            score_label, contrib_label, better_label = 'cosine similarity', 'contribution to cosine', 'higher'
+        elif metric == 'euclidean':
+            score_label, contrib_label, better_label = 'euclidean distance', 'squared difference', 'lower'
+        else:
+            score_label, contrib_label, better_label = 'partwise distance', 'partwise difference', 'lower'
+
+        lines = [
+            f"\n{'=' * 80}",
+            f"COMPARE TEAM {team_id} ⇄ GROUP {group_for_centroid}  [metric: {metric}]",
+            f"{'=' * 80}",
+            f"  Team {team_id} members : {', '.join(results['teams'][team_id])}",
+            f"  Group centroid built from teams: {group_for_centroid}",
+            f"  Overall {score_label} to group centroid = {overall_score:.4f}",
+        ]
+        if metric != 'euclidean':
+            lines.append(f"  Euclidean distance                       = {euclidean:.4f}")
+        if rank is not None:
+            lines.append(
+                f"  Team {team_id} ranks #{rank} ({better_label} is closer) "
+                f"to the group centroid out of {len(sims)} teams"
+            )
+        lines.append("  Top differing features vs. group centroid:")
+        for feat, tv, gv, diff in top_feature_diffs:
+            lines.append(f"    - {feat}: team={tv:.4f}, group={gv:.4f} (Δ={diff:.4f})")
+        lines.append("  Top similar features vs. group centroid (smallest Δ):")
+        for feat, tv, gv, diff in top_feature_similar:
+            lines.append(f"    - {feat}: team={tv:.4f}, group={gv:.4f} (Δ={diff:.4f})")
+        lines.append(f"  Top features by {contrib_label}:")
+        for feat, tv, gv, contrib in top_contribs:
+            lines.append(f"    - {feat}: contrib={contrib:.4f} (team={tv:.4f}, group={gv:.4f})")
+        if category_scores:
+            lines.append(f"  Per-category {score_label}s:")
+            for cat, score in category_scores.items():
+                if score is None:
+                    lines.append(f"    - {cat}: data missing")
+                else:
+                    lines.append(f"    - {cat}: {score:.4f}")
+        print("\n".join(lines))
+
+        return {
+            'team': team_id,
+            'group': group_for_centroid,
+            'metric': metric,
+            'overall_score': overall_score,
+            'euclidean': euclidean,
+            'team_centroid': vec_team.tolist(),
+            'group_centroid': group_centroid.tolist(),
+            'neighbor_rank': rank,
+            'total_teams_compared': len(sims),
+            'per_feature_diffs': per_feature,
+            'top_feature_diffs': top_feature_diffs,
+            'top_feature_similar': top_feature_similar,
+            'per_feature_contribs': per_feature_contribs,
+            'top_contribs': top_contribs,
+            'category_scores': category_scores,
+        }
+
+    def find_similar_teams(
+            self,
+            team_id: int,
+            results: Dict,
+            top_n: int = 3,
+            metric: str = 'euclidean',
+    ) -> List[Tuple[int, float]]:
+        """
+        Find the most similar teams to a given team by centroid distance.
+
+        Mirrors
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.find_similar_entities`
+        at the team level.
+
+        Args:
+            team_id: ID of the query team.
+            results: Output dict from :meth:`matchmake`.
+            top_n: Number of similar teams to return.
+            metric: ``'cosine'``, ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            List of ``(other_team_id, score)`` tuples, ordered best-first
+            (highest cosine similarity, or lowest distance).
+        """
+        if metric not in ('cosine', 'euclidean', 'partwise'):
+            raise ValueError(f"metric must be 'cosine', 'euclidean' or 'partwise', got '{metric}'")
+
+        team_stats = results['team_stats']
+        if team_id not in team_stats:
+            raise ValueError(f"Team id {team_id} not found in results.")
+
+        target = np.array(team_stats[team_id]['centroid'], dtype=float)
+        norm_target = float(np.linalg.norm(target))
+
+        if metric == 'cosine':
+            label = 'most similar (cosine similarity; higher is better)'
+        elif metric == 'euclidean':
+            label = 'closest (euclidean distance; lower is better)'
+        else:
+            label = 'closest (partwise distance; lower is better)'
+
+        print(f"\nFinding teams similar to Team {team_id} ({metric}):")
+
+        scores = []
+        for tid, stats in team_stats.items():
+            if tid == team_id:
+                continue
+            vec = np.array(stats['centroid'], dtype=float)
+            nv = float(np.linalg.norm(vec))
+            if metric == 'cosine':
+                score = float(np.dot(target, vec) / (norm_target * nv)) \
+                    if norm_target > 0 and nv > 0 else 0.0
+            elif metric == 'euclidean':
+                score = float(np.linalg.norm(target - vec))
+            else:
+                score = float(sum(abs(target[i] - vec[i]) for i in range(len(target))))
+            scores.append((tid, score))
+
+        scores.sort(key=lambda x: x[1], reverse=(metric == 'cosine'))
+
+        print(f"  Top {min(top_n, len(scores))} {label}:")
+        for i, (tid, score) in enumerate(scores[:top_n], 1):
+            members_str = ', '.join(results['teams'][tid])
+            print(f"    {i}. Team {tid} (score={score:.4f}): {members_str}")
+
+        return scores[:top_n]
+
+    def find_similar_entities(
+            self,
+            entity_name: str,
+            top_n: int = 5,
+            use_category: Optional[str] = None,
+            metric: str = 'cosine',
+    ) -> List[Tuple[str, float]]:
+        """
+        Find the most similar entities to a given entity using the underlying analyzer.
+
+        Delegates directly to
+        :meth:`~MultiDimensionalAnalyzerClass.MultiDimensionalAnalyzer.find_similar_entities`
+        so callers can query entity-level similarity without leaving the
+        :class:`Matchmaker` API.
+
+        Args:
+            entity_name: Name of the entity to compare.
+            top_n: Number of similar entities to return.
+            use_category: If set, compare only on this category's features.
+            metric: ``'cosine'`` (default), ``'euclidean'``, or ``'partwise'``.
+
+        Returns:
+            List of ``(name, score)`` tuples ordered best-first.
+        """
+        return self.analyzer.find_similar_entities(
+            entity_name,
+            top_n=top_n,
+            use_category=use_category,
+            metric=metric,
         )
 
     # ------------------------------------------------------------------

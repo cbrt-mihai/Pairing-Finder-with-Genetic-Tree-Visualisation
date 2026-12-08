@@ -172,6 +172,31 @@ if EXAMPLE == 'hunt':
     hunt_matchups_ffa = hunt_mm.create_matchups(hunt_results_trios, hunt_matchup_ffa)
     hunt_mm.export_matchups(hunt_matchups_ffa, "hunt_trio_ffa_matchups.json")
 
+    # ── Hunt F: compare & find-similar ────────────────────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT F — Compare teams and find similar teams / entities")
+    print("-" * 80)
+
+    # Compare Team 1 vs Team 2 from the balanced duos result
+    hunt_mm.compare_teams(1, 2, hunt_results_duos, top_n_features=6, metric='euclidean')
+
+    # Compare Team 1 vs all other duo teams (treat teams 2–5 as the reference group)
+    hunt_mm.compare_team_to_group(1, [2, 3, 4, 5], hunt_results_duos,
+                                  top_n_features=6, metric='euclidean')
+
+    # Find the 3 duo teams most similar to Team 1
+    hunt_mm.find_similar_teams(1, hunt_results_duos, top_n=3, metric='euclidean')
+
+    # Compare two trio teams using cosine similarity
+    hunt_mm.compare_teams(1, 2, hunt_results_trios, top_n_features=5, metric='cosine')
+
+    # Find the 3 trio teams most similar to Team 3
+    hunt_mm.find_similar_teams(3, hunt_results_trios, top_n=3, metric='cosine')
+
+    # Entity-level: find the 5 players most similar to the first player in Team 1
+    first_player = hunt_results_duos['teams'][1][0]
+    hunt_mm.find_similar_entities(first_player, top_n=5, metric='euclidean')
+
     print("\n" + "=" * 80)
     print("HUNT EXAMPLE COMPLETE")
     print("=" * 80)
@@ -286,6 +311,33 @@ elif EXAMPLE == 'lol_champ':
     )
     lol_matchups_strict = lol_champ_mm.create_matchups(lol_results_balanced, lol_matchup_strict)
     lol_champ_mm.export_matchups(lol_matchups_strict, "lol_champ_balanced_matchups_strict.json")
+
+    # ── LoL Champ E: compare & find-similar ───────────────────────────────
+    print("\n" + "-" * 80)
+    print("LOL CHAMP E — Compare teams and find similar teams / champions")
+    print("-" * 80)
+
+    # Compare Team 1 vs Team 2 from diverse draft teams (euclidean)
+    lol_champ_mm.compare_teams(1, 2, lol_results_diverse,
+                               top_n_features=5, metric='euclidean')
+
+    # Compare Team 1 vs Team 2 from balanced power teams (cosine)
+    lol_champ_mm.compare_teams(1, 2, lol_results_balanced,
+                               top_n_features=5, metric='cosine')
+
+    # Compare Team 1 against teams 2–4 as a reference group (diverse result)
+    lol_champ_mm.compare_team_to_group(1, [2, 3, 4], lol_results_diverse,
+                                       top_n_features=5, metric='euclidean')
+
+    # Find the 3 balanced teams most similar to Team 1
+    lol_champ_mm.find_similar_teams(1, lol_results_balanced, top_n=3, metric='euclidean')
+
+    # Find the 3 diverse teams most similar to Team 2 by cosine
+    lol_champ_mm.find_similar_teams(2, lol_results_diverse, top_n=3, metric='cosine')
+
+    # Entity-level: find the 5 champions most similar to the first pick in Team 1
+    first_champ = lol_results_diverse['teams'][1][0]
+    lol_champ_mm.find_similar_entities(first_champ, top_n=5, metric='cosine')
 
     print("\n" + "=" * 80)
     print("LOL CHAMPION EXAMPLE COMPLETE")
@@ -408,6 +460,32 @@ elif EXAMPLE == 'lol_player':
         lol_player_results_full, lol_player_matchup_bracket
     )
     lol_player_mm.export_matchups(lol_player_matchups_bracket, "lol_player_bracket_matchups.json")
+
+    # ── LoL Player E: compare & find-similar ──────────────────────────────
+    print("\n" + "-" * 80)
+    print("LOL PLAYER E — Compare teams and find similar teams / players")
+    print("-" * 80)
+
+    # Compare all four full-pool teams pairwise (Team 1 vs each other)
+    for opponent_id in [2, 3, 4]:
+        lol_player_mm.compare_teams(1, opponent_id, lol_player_results_full,
+                                    top_n_features=5, metric='euclidean')
+
+    # Compare Team 1 against teams 2–4 as a reference group
+    lol_player_mm.compare_team_to_group(1, [2, 3, 4], lol_player_results_full,
+                                        top_n_features=5, metric='euclidean')
+
+    # Find the most similar team to each team in the full-pool result
+    for tid in sorted(lol_player_results_full['teams'].keys()):
+        lol_player_mm.find_similar_teams(tid, lol_player_results_full,
+                                         top_n=1, metric='euclidean')
+
+    # Entity-level: find the 5 players most similar to the first player in Team 1
+    first_player = lol_player_results_full['teams'][1][0]
+    lol_player_mm.find_similar_entities(first_player, top_n=5, metric='euclidean')
+
+    # Entity-level: same query using cosine similarity
+    lol_player_mm.find_similar_entities(first_player, top_n=5, metric='cosine')
 
     print("\n" + "=" * 80)
     print("LOL PLAYER EXAMPLE COMPLETE")
@@ -575,6 +653,41 @@ elif EXAMPLE == 'overwatch':
     )
     ow_matchups_3way = ow_mm.create_matchups(ow_results_diverse, ow_matchup_3way)
     ow_mm.export_matchups(ow_matchups_3way, "ow_3way_showdown_matchups.json")
+
+    # ── OW G: compare & find-similar ──────────────────────────────────────
+    print("\n" + "-" * 80)
+    print("OW G — Compare teams and find similar teams / players")
+    print("-" * 80)
+
+    # Compare Team 1 vs Team 2 from the full balanced pool (euclidean)
+    ow_mm.compare_teams(1, 2, ow_results_full, top_n_features=6, metric='euclidean')
+
+    # Compare Team 1 vs Team 2 from the full balanced pool (cosine)
+    ow_mm.compare_teams(1, 2, ow_results_full, top_n_features=6, metric='cosine')
+
+    # Compare Team 1 against teams 2–4 as a reference group
+    ow_mm.compare_team_to_group(1, [2, 3, 4], ow_results_full,
+                                top_n_features=6, metric='euclidean')
+
+    # Compare Team 2 against teams 1 and 3 as a reference group (partwise)
+    ow_mm.compare_team_to_group(2, [1, 3], ow_results_full,
+                                top_n_features=5, metric='partwise')
+
+    # Find the 3 full-pool teams most similar to Team 1
+    ow_mm.find_similar_teams(1, ow_results_full, top_n=3, metric='euclidean')
+
+    # Find the most similar diverse team to Team 1
+    ow_mm.find_similar_teams(1, ow_results_diverse, top_n=3, metric='euclidean')
+
+    # Entity-level: find the 5 players most similar to the first player in Team 1
+    first_player = ow_results_full['teams'][1][0]
+    ow_mm.find_similar_entities(first_player, top_n=5, metric='euclidean')
+
+    # Entity-level: same query scoped to a specific category (if categories exist)
+    if ow_analyzer.has_categories:
+        first_cat = list(ow_analyzer.category_definitions.keys())[0]
+        ow_mm.find_similar_entities(first_player, top_n=5,
+                                    use_category=first_cat, metric='cosine')
 
     print("\n" + "=" * 80)
     print("OVERWATCH EXAMPLE COMPLETE")
