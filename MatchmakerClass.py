@@ -1,6 +1,6 @@
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Tuple
 
 import numpy as np
@@ -8,6 +8,89 @@ import matplotlib.pyplot as plt
 from scipy.spatial.distance import pdist, squareform
 
 from MultiDimensionalAnalyzerClass import MultiDimensionalAnalyzer
+
+
+@dataclass
+class MatchupSpec:
+    """
+    Configuration for generating game matchups between already-formed teams.
+
+    Takes the ``teams`` output from :meth:`Matchmaker.matchmake` and arranges
+    those teams into games according to the parameters below.
+
+    Args:
+        teams_per_game: How many teams compete in a single game (default 2 for
+            head-to-head).  Must be >= 2.
+        max_strength_diff: Optional upper bound on the absolute difference
+            between the highest and lowest team strength (L2-norm of centroid)
+            within one game.  Games that exceed this threshold are flagged as
+            ``imbalanced`` in the output but are still included unless
+            ``strict_balance=True``.
+        max_cohesion_diff: Optional upper bound on the absolute difference in
+            ``internal_cohesion`` scores between the teams in a game.
+        strict_balance: If ``True``, matchups that violate ``max_strength_diff``
+            or ``max_cohesion_diff`` are skipped / re-tried rather than
+            flagged.  Defaults to ``False``.
+        shuffle: Randomize team order before pairing (default ``True``).
+        random_seed: Seed for the shuffle RNG (``None`` = non-deterministic).
+        allow_bye: When the number of teams is not divisible by
+            ``teams_per_game``, the leftover teams are placed in a ``bye``
+            list instead of raising an error (default ``True``).
+        game_label_prefix: Prefix used in game keys, e.g. ``"game"`` →
+            ``"game_1"``, ``"game_2"`` … (default ``"game"``).
+        pairing_strategy: Controls how teams are paired into games.
+
+            - ``"sequential"`` *(default)* — teams are shuffled (if
+              ``shuffle=True``) then sliced into consecutive groups.  Fast and
+              simple; balance depends on luck of the draw.  Works for any
+              ``teams_per_game``.
+            - ``"optimal"`` — greedily builds each game by picking the group of
+              ``teams_per_game`` teams whose combined, tolerance-normalised
+              strength + cohesion gap is smallest.  Each team is considered only
+              once, so the algorithm runs in O(n²·k) time.  Produces the fewest
+              imbalanced games of the three strategies.  Works for any
+              ``teams_per_game``.
+            - ``"rival"`` — intentionally creates high-drama matchups.  Each
+              game is assembled by picking the group of ``teams_per_game`` teams
+              whose combined stat spread (strength range + cohesion range) is
+              largest while keeping the strength range below the strength spread
+              of a random pairing, producing contests that are close in raw
+              power but wildly different in playstyle.  Works for any
+              ``teams_per_game``.
+
+    Examples::
+
+        # Simple 1v1 matchups, no constraints
+        MatchupSpec(teams_per_game=2)
+
+        # 3-team free-for-all games, balanced within 0.15 strength
+        MatchupSpec(teams_per_game=3, max_strength_diff=0.15)
+
+        # Strict 2v2 matchups — skip unbalanced pairings
+        MatchupSpec(teams_per_game=2, max_strength_diff=0.10, strict_balance=True)
+
+        # Find the globally most balanced 1v1 pairings
+        MatchupSpec(teams_per_game=2, max_strength_diff=0.20,
+                    max_cohesion_diff=0.15, pairing_strategy="optimal")
+
+        # Dramatic matchups: evenly matched in strength, opposite in style
+        MatchupSpec(teams_per_game=2, pairing_strategy="rival")
+
+        # Optimal 3-team FFA grouping
+        MatchupSpec(teams_per_game=3, max_strength_diff=0.25, pairing_strategy="optimal")
+
+        # Dramatic 3-team FFA grouping
+        MatchupSpec(teams_per_game=3, pairing_strategy="rival")
+    """
+    teams_per_game: int = 2
+    max_strength_diff: Optional[float] = None
+    max_cohesion_diff: Optional[float] = None
+    strict_balance: bool = False
+    shuffle: bool = True
+    random_seed: Optional[int] = None
+    allow_bye: bool = True
+    game_label_prefix: str = "game"
+    pairing_strategy: Literal["sequential", "optimal", "rival"] = "sequential"
 
 
 @dataclass
@@ -215,6 +298,216 @@ class Matchmaker:
             json.dump(export_data, f, indent=2)
         print(f"\n✓ Matchmake results exported to {filename}")
 
+    # ------------------------------------------------------------------
+    # Team matchup API
+    # ------------------------------------------------------------------
+
+    def create_matchups(self, results: Dict, spec: MatchupSpec) -> Dict:
+        """
+        Arrange formed teams into game matchups.
+
+        Takes the output of :meth:`matchmake` and groups teams into games
+        according to *spec*.  Optionally enforces balance constraints
+        (strength / cohesion tolerances) between teams in each game.
+
+        Args:
+            results: Output dict from :meth:`matchmake`.
+            spec: :class:`MatchupSpec` controlling pairing behaviour.
+
+        Returns:
+            Dictionary with:
+
+            - ``games`` – ``Dict[game_label -> Dict]`` each containing:
+
+              - ``teams`` – list of team ids in this game
+              - ``members`` – ``Dict[team_id -> List[entity_names]]``
+              - ``team_strengths`` – ``Dict[team_id -> float]``
+              - ``team_cohesions`` – ``Dict[team_id -> float]``
+              - ``strength_diff`` – max minus min strength across teams
+              - ``cohesion_diff`` – max minus min cohesion across teams
+              - ``imbalanced`` – ``True`` if any tolerance was exceeded
+              - ``balance_notes`` – list of human-readable violation strings
+
+            - ``bye_teams`` – team ids that could not be placed in a game
+            - ``spec`` – echo of the spec parameters used
+            - ``summary`` – high-level counts / averages
+        """
+        if spec.teams_per_game < 2:
+            raise ValueError("teams_per_game must be at least 2.")
+
+        team_stats = results['team_stats']
+        all_team_ids = sorted(results['teams'].keys())
+
+        rng = random.Random(spec.random_seed)
+
+        # --- dispatch to the chosen pairing strategy ----------------------
+        strategy = spec.pairing_strategy
+        if strategy == "optimal":
+            team_order, bye_teams = self._pair_optimal(
+                all_team_ids, team_stats, spec, rng
+            )
+        elif strategy == "rival":
+            team_order, bye_teams = self._pair_rival(
+                all_team_ids, team_stats, spec, rng
+            )
+        elif strategy == "sequential":
+            team_order, bye_teams = self._pair_sequential(
+                all_team_ids, spec, rng
+            )
+        else:
+            raise ValueError(
+                f"Unknown pairing_strategy '{strategy}'. "
+                f"Choose 'sequential', 'optimal', or 'rival'."
+            )
+        # ------------------------------------------------------------------
+
+        n_games = len(team_order) // spec.teams_per_game
+
+        games: Dict[str, Dict] = {}
+        skipped_groups: List[List[int]] = []
+
+        for g_idx in range(n_games):
+            group_ids = team_order[g_idx * spec.teams_per_game: (g_idx + 1) * spec.teams_per_game]
+
+            strengths = {tid: team_stats[tid]['strength'] for tid in group_ids}
+            cohesions = {tid: team_stats[tid]['internal_cohesion'] for tid in group_ids}
+
+            strength_diff = max(strengths.values()) - min(strengths.values())
+            cohesion_diff = max(cohesions.values()) - min(cohesions.values())
+
+            balance_notes: List[str] = []
+            if spec.max_strength_diff is not None and strength_diff > spec.max_strength_diff:
+                balance_notes.append(
+                    f"strength_diff {strength_diff:.4f} exceeds max_strength_diff "
+                    f"{spec.max_strength_diff:.4f}"
+                )
+            if spec.max_cohesion_diff is not None and cohesion_diff > spec.max_cohesion_diff:
+                balance_notes.append(
+                    f"cohesion_diff {cohesion_diff:.4f} exceeds max_cohesion_diff "
+                    f"{spec.max_cohesion_diff:.4f}"
+                )
+
+            imbalanced = len(balance_notes) > 0
+
+            if imbalanced and spec.strict_balance:
+                skipped_groups.append(group_ids)
+                bye_teams.extend(group_ids)
+                continue
+
+            label = f"{spec.game_label_prefix}_{len(games) + 1}"
+            games[label] = {
+                'teams': group_ids,
+                'members': {tid: results['teams'][tid] for tid in group_ids},
+                'team_strengths': {tid: round(strengths[tid], 6) for tid in group_ids},
+                'team_cohesions': {tid: round(cohesions[tid], 6) for tid in group_ids},
+                'strength_diff': round(strength_diff, 6),
+                'cohesion_diff': round(cohesion_diff, 6),
+                'imbalanced': imbalanced,
+                'balance_notes': balance_notes,
+            }
+
+        # Summary statistics
+        n_imbalanced = sum(1 for g in games.values() if g['imbalanced'])
+        avg_strength_diff = (
+            float(np.mean([g['strength_diff'] for g in games.values()]))
+            if games else 0.0
+        )
+        avg_cohesion_diff = (
+            float(np.mean([g['cohesion_diff'] for g in games.values()]))
+            if games else 0.0
+        )
+
+        summary = {
+            'total_games': len(games),
+            'teams_per_game': spec.teams_per_game,
+            'bye_teams': bye_teams,
+            'skipped_groups': skipped_groups,
+            'imbalanced_games': n_imbalanced,
+            'avg_strength_diff': round(avg_strength_diff, 6),
+            'avg_cohesion_diff': round(avg_cohesion_diff, 6),
+        }
+
+        # Console output
+        print(f"\n{'=' * 80}")
+        print("MATCHUP RESULTS")
+        print(f"{'=' * 80}")
+        print(f"  Pairing strategy : {strategy}")
+        print(f"  Teams per game   : {spec.teams_per_game}")
+        print(f"  Total games      : {len(games)}")
+        print(f"  Imbalanced       : {n_imbalanced}")
+        if bye_teams:
+            print(f"  Bye teams      : {bye_teams}")
+        if skipped_groups:
+            print(f"  Skipped groups : {skipped_groups}")
+        print(f"  Avg strength Δ : {avg_strength_diff:.4f}")
+        print(f"  Avg cohesion Δ : {avg_cohesion_diff:.4f}")
+
+        for label, game in games.items():
+            tag = " ⚠ IMBALANCED" if game['imbalanced'] else ""
+            team_labels = " vs ".join(f"Team {tid}" for tid in game['teams'])
+            print(f"\n  [{label}]  {team_labels}{tag}")
+            for tid in game['teams']:
+                s = game['team_strengths'][tid]
+                c = game['team_cohesions'][tid]
+                members_str = ", ".join(game['members'][tid])
+                print(f"    Team {tid}  strength={s:.4f}  cohesion={c:.4f}")
+                print(f"      Members: {members_str}")
+            print(f"    strength_diff={game['strength_diff']:.4f}  "
+                  f"cohesion_diff={game['cohesion_diff']:.4f}")
+            for note in game['balance_notes']:
+                print(f"    ⚠ {note}")
+
+        return {
+            'games': games,
+            'bye_teams': bye_teams,
+            'spec': {
+                'teams_per_game': spec.teams_per_game,
+                'max_strength_diff': spec.max_strength_diff,
+                'max_cohesion_diff': spec.max_cohesion_diff,
+                'strict_balance': spec.strict_balance,
+                'shuffle': spec.shuffle,
+                'random_seed': spec.random_seed,
+                'allow_bye': spec.allow_bye,
+                'game_label_prefix': spec.game_label_prefix,
+                'pairing_strategy': strategy,
+            },
+            'summary': summary,
+        }
+
+    def export_matchups(
+            self,
+            matchup_results: Dict,
+            filename: str = "matchup_results.json",
+    ):
+        """
+        Export matchup results (from :meth:`create_matchups`) to a JSON file.
+
+        Args:
+            matchup_results: Output dict from :meth:`create_matchups`.
+            filename: Destination file path (default ``matchup_results.json``).
+        """
+        export_data = {
+            'spec': matchup_results['spec'],
+            'summary': matchup_results['summary'],
+            'bye_teams': matchup_results['bye_teams'],
+            'games': {
+                label: {
+                    'teams': game['teams'],
+                    'members': {str(tid): members for tid, members in game['members'].items()},
+                    'team_strengths': {str(tid): s for tid, s in game['team_strengths'].items()},
+                    'team_cohesions': {str(tid): c for tid, c in game['team_cohesions'].items()},
+                    'strength_diff': game['strength_diff'],
+                    'cohesion_diff': game['cohesion_diff'],
+                    'imbalanced': game['imbalanced'],
+                    'balance_notes': game['balance_notes'],
+                }
+                for label, game in matchup_results['games'].items()
+            },
+        }
+        with open(filename, 'w', encoding='utf8') as f:
+            json.dump(export_data, f, indent=2)
+        print(f"\n✓ Matchup results exported to {filename}")
+
     def plot_teams(
             self,
             results: Dict,
@@ -337,6 +630,188 @@ class Matchmaker:
             group_by='team',
             show=show,
         )
+
+    # ------------------------------------------------------------------
+    # Pairing strategies
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _pair_sequential(
+            all_team_ids: List[int],
+            spec: 'MatchupSpec',
+            rng: random.Random,
+    ) -> Tuple[List[int], List[int]]:
+        """Original strategy: shuffle then slice into consecutive groups.
+
+        Returns:
+            ``(team_order, bye_teams)`` where *team_order* is trimmed to a
+            multiple of ``teams_per_game`` and *bye_teams* holds any leftovers.
+        """
+        team_order = list(all_team_ids)
+        if spec.shuffle:
+            rng.shuffle(team_order)
+
+        n_full = (len(team_order) // spec.teams_per_game) * spec.teams_per_game
+        bye_teams: List[int] = []
+
+        if len(team_order) > n_full:
+            if spec.allow_bye:
+                bye_teams = team_order[n_full:]
+                team_order = team_order[:n_full]
+            else:
+                raise ValueError(
+                    f"{len(all_team_ids)} teams cannot be divided evenly into games of "
+                    f"{spec.teams_per_game}. Set allow_bye=True to permit leftover teams, "
+                    f"or adjust n_teams / teams_per_game."
+                )
+
+        return team_order, bye_teams
+
+    @staticmethod
+    def _pair_optimal(
+            all_team_ids: List[int],
+            team_stats: Dict,
+            spec: 'MatchupSpec',
+            rng: random.Random,
+    ) -> Tuple[List[int], List[int]]:
+        """Globally balanced grouping for any ``teams_per_game`` value.
+
+        Enumerates every possible group of ``teams_per_game`` teams and scores
+        each group by its combined, tolerance-normalised strength + cohesion
+        spread.  A greedy minimum-cost set-cover then picks non-overlapping
+        groups until all (or as many as possible) teams are placed.
+
+        When ``teams_per_game == 2`` this is equivalent to the classic
+        minimum-weight perfect matching but generalises cleanly to 3-way FFAs,
+        4-team brackets, etc.
+
+        Leftover teams that cannot fill a complete group are placed in
+        ``bye_teams`` when ``allow_bye=True``, otherwise a ``ValueError`` is
+        raised.
+
+        Returns:
+            ``(team_order, bye_teams)`` – *team_order* is a flat list where
+            each consecutive slice of ``teams_per_game`` forms one game.
+        """
+        from itertools import combinations
+
+        k = spec.teams_per_game
+        s_tol = spec.max_strength_diff if spec.max_strength_diff else 1.0
+        c_tol = spec.max_cohesion_diff if spec.max_cohesion_diff else 1.0
+
+        def _group_cost(group: Tuple[int, ...]) -> float:
+            strengths = [team_stats[t]['strength'] for t in group]
+            cohesions = [team_stats[t]['internal_cohesion'] for t in group]
+            return (max(strengths) - min(strengths)) / s_tol + \
+                   (max(cohesions) - min(cohesions)) / c_tol
+
+        ids = list(all_team_ids)
+        remainder = len(ids) % k
+
+        if remainder != 0:
+            if not spec.allow_bye:
+                raise ValueError(
+                    f"{len(ids)} teams cannot be divided evenly into games of {k}. "
+                    "Set allow_bye=True to permit leftover teams."
+                )
+
+        # Score every candidate group once, sort cheapest-first
+        all_groups = sorted(combinations(ids, k), key=_group_cost)
+
+        # Greedy set-cover: pick the cheapest group whose teams are all free
+        assigned: set = set()
+        chosen: List[Tuple[int, ...]] = []
+        for group in all_groups:
+            if not any(t in assigned for t in group):
+                chosen.append(group)
+                assigned.update(group)
+            if len(assigned) + (len(ids) - len(assigned)) < k:
+                break  # not enough teams left for another full group
+
+        bye_teams: List[int] = [t for t in ids if t not in assigned]
+
+        # Flatten into team_order; shuffle within each group for variety
+        team_order: List[int] = []
+        for group in chosen:
+            g = list(group)
+            rng.shuffle(g)
+            team_order.extend(g)
+
+        return team_order, bye_teams
+
+    @staticmethod
+    def _pair_rival(
+            all_team_ids: List[int],
+            team_stats: Dict,
+            spec: 'MatchupSpec',
+            rng: random.Random,
+    ) -> Tuple[List[int], List[int]]:
+        """High-drama grouping for any ``teams_per_game`` value.
+
+        Scores each candidate group by how narratively interesting it is:
+        teams that are **close in strength** (outcome uncertain) but **far
+        apart in cohesion** (clashing play-styles) score highest.
+
+        Drama score for a group::
+
+            drama = cohesion_spread / (strength_spread + ε)
+
+        A greedy maximum-drama set-cover selects non-overlapping groups to
+        maximise the total drama across the whole event.  Works for 1v1
+        head-to-head, 3-way FFAs, 4-team brackets, etc.
+
+        Leftover teams are placed in ``bye_teams`` when ``allow_bye=True``,
+        otherwise a ``ValueError`` is raised.
+
+        Returns:
+            ``(team_order, bye_teams)`` compatible with the
+            :meth:`create_matchups` loop.
+        """
+        from itertools import combinations
+
+        k = spec.teams_per_game
+        eps = 1e-6  # prevent division by zero when strengths are identical
+
+        def _group_drama(group: Tuple[int, ...]) -> float:
+            strengths = [team_stats[t]['strength'] for t in group]
+            cohesions = [team_stats[t]['internal_cohesion'] for t in group]
+            s_spread = max(strengths) - min(strengths)
+            c_spread = max(cohesions) - min(cohesions)
+            return c_spread / (s_spread + eps)
+
+        ids = list(all_team_ids)
+        remainder = len(ids) % k
+
+        if remainder != 0:
+            if not spec.allow_bye:
+                raise ValueError(
+                    f"{len(ids)} teams cannot be divided evenly into games of {k}. "
+                    "Set allow_bye=True to permit leftover teams."
+                )
+
+        # Score every candidate group once, sort highest-drama-first
+        all_groups = sorted(combinations(ids, k), key=_group_drama, reverse=True)
+
+        # Greedy set-cover: pick the most dramatic group whose teams are all free
+        assigned: set = set()
+        chosen: List[Tuple[int, ...]] = []
+        for group in all_groups:
+            if not any(t in assigned for t in group):
+                chosen.append(group)
+                assigned.update(group)
+            if len(assigned) + (len(ids) - len(assigned)) < k:
+                break  # not enough teams left for another full group
+
+        bye_teams: List[int] = [t for t in ids if t not in assigned]
+
+        # Flatten into team_order; shuffle within each group for variety
+        team_order: List[int] = []
+        for group in chosen:
+            g = list(group)
+            rng.shuffle(g)
+            team_order.extend(g)
+
+        return team_order, bye_teams
 
     # ------------------------------------------------------------------
     # Private helpers

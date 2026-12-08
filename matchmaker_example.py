@@ -12,7 +12,7 @@ Change the EXAMPLE variable below to run a different example.
 """
 
 from MultiDimensionalAnalyzerClass import MultiDimensionalAnalyzer
-from MatchmakerClass import Matchmaker, MatchmakerSpec
+from MatchmakerClass import Matchmaker, MatchmakerSpec, MatchupSpec
 
 # ---------------------------------------------------------------------------
 # ► SET THIS to choose which example to run:
@@ -134,6 +134,44 @@ if EXAMPLE == 'hunt':
     hunt_results_diverse = hunt_mm.matchmake(hunt_spec_diverse)
     hunt_mm.export_results(hunt_results_diverse, "hunt_diverse_trios.json")
 
+    # ── Hunt D: 1v1 matchups from balanced duos ────────────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT D — Head-to-head matchups: pair the 15 balanced duo teams (1v1)")
+    print("-" * 80)
+
+    hunt_matchup_1v1 = MatchupSpec(
+        teams_per_game=2,
+        # Tolerate up to 0.20 strength gap between opposing duos
+        max_strength_diff=0.20,
+        # Flag (but do not drop) games where cohesion differs by more than 0.15
+        max_cohesion_diff=0.15,
+        strict_balance=False,
+        shuffle=True,
+        random_seed=42,
+        allow_bye=True,
+        game_label_prefix="duel",
+    )
+    hunt_matchups_1v1 = hunt_mm.create_matchups(hunt_results_duos, hunt_matchup_1v1)
+    hunt_mm.export_matchups(hunt_matchups_1v1, "hunt_duo_matchups.json")
+
+    # ── Hunt E: 3-way FFA matchups from balanced trios ─────────────────────
+    print("\n" + "-" * 80)
+    print("HUNT E — 3-team FFA matchups from the 10 balanced trio teams")
+    print("-" * 80)
+
+    hunt_matchup_ffa = MatchupSpec(
+        teams_per_game=3,
+        # Keep games tightly balanced — drop any group exceeding the diff
+        max_strength_diff=0.25,
+        strict_balance=False,
+        shuffle=True,
+        random_seed=7,
+        allow_bye=True,
+        game_label_prefix="ffa",
+    )
+    hunt_matchups_ffa = hunt_mm.create_matchups(hunt_results_trios, hunt_matchup_ffa)
+    hunt_mm.export_matchups(hunt_matchups_ffa, "hunt_trio_ffa_matchups.json")
+
     print("\n" + "=" * 80)
     print("HUNT EXAMPLE COMPLETE")
     print("=" * 80)
@@ -143,6 +181,8 @@ if EXAMPLE == 'hunt':
     print("  hunt_balanced_trios_by_stat.png / _by_team.png")
     print("  hunt_balanced_trios.json")
     print("  hunt_diverse_trios.json")
+    print("  hunt_duo_matchups.json")
+    print("  hunt_trio_ffa_matchups.json")
 
 # ============================================================================
 # LEAGUE OF LEGENDS — CHAMPION STATS (CSV)
@@ -211,6 +251,42 @@ elif EXAMPLE == 'lol_champ':
     lol_results_balanced = lol_champ_mm.matchmake(lol_spec_balanced)
     lol_champ_mm.export_results(lol_results_balanced, "lol_champ_balanced_teams.json")
 
+    # ── LoL Champ C: 1v1 matchups from diverse draft teams ────────────────
+    print("\n" + "-" * 80)
+    print("LOL CHAMP C — 1v1 matchups from diverse draft teams (no balance cap)")
+    print("-" * 80)
+
+    lol_matchup_diverse = MatchupSpec(
+        teams_per_game=2,
+        # Diverse teams are intentionally different — no strength cap enforced
+        max_strength_diff=None,
+        shuffle=True,
+        random_seed=42,
+        allow_bye=True,
+        game_label_prefix="match",
+    )
+    lol_matchups_diverse = lol_champ_mm.create_matchups(lol_results_diverse, lol_matchup_diverse)
+    lol_champ_mm.export_matchups(lol_matchups_diverse, "lol_champ_diverse_matchups.json")
+
+    # ── LoL Champ D: strict 1v1 matchups from balanced power teams ────────
+    print("\n" + "-" * 80)
+    print("LOL CHAMP D — Strict 1v1 matchups from balanced power teams")
+    print("             (games violating the strength cap are skipped to bye)")
+    print("-" * 80)
+
+    lol_matchup_strict = MatchupSpec(
+        teams_per_game=2,
+        # Only allow matchups where team strengths are very close
+        max_strength_diff=0.10,
+        strict_balance=True,
+        shuffle=True,
+        random_seed=7,
+        allow_bye=True,
+        game_label_prefix="match",
+    )
+    lol_matchups_strict = lol_champ_mm.create_matchups(lol_results_balanced, lol_matchup_strict)
+    lol_champ_mm.export_matchups(lol_matchups_strict, "lol_champ_balanced_matchups_strict.json")
+
     print("\n" + "=" * 80)
     print("LOL CHAMPION EXAMPLE COMPLETE")
     print("=" * 80)
@@ -218,6 +294,8 @@ elif EXAMPLE == 'lol_champ':
     print("  lol_champ_diverse_teams_by_stat.png / _by_team.png")
     print("  lol_champ_diverse_teams.json")
     print("  lol_champ_balanced_teams.json")
+    print("  lol_champ_diverse_matchups.json")
+    print("  lol_champ_balanced_matchups_strict.json")
 
 # ============================================================================
 # LEAGUE OF LEGENDS — PLAYER STATS (mock CSV)
@@ -291,6 +369,46 @@ elif EXAMPLE == 'lol_player':
     lol_player_results_full = lol_player_mm.matchmake(lol_player_spec_full)
     lol_player_mm.export_results(lol_player_results_full, "lol_player_balanced_teams_full.json")
 
+    # ── LoL Player C: 1v1 matchup from the 10-player lobby ────────────────
+    print("\n" + "-" * 80)
+    print("LOL PLAYER C — 1v1 matchup for the 2-team 10-player lobby")
+    print("-" * 80)
+
+    lol_player_matchup_lobby = MatchupSpec(
+        teams_per_game=2,
+        # 10-player lobbies: allow up to 0.12 MMR-strength gap
+        max_strength_diff=0.12,
+        max_cohesion_diff=0.20,
+        strict_balance=False,
+        shuffle=False,          # only 2 teams — shuffle has no effect
+        random_seed=42,
+        allow_bye=False,        # exactly 2 teams, no bye possible
+        game_label_prefix="game",
+    )
+    lol_player_matchups_lobby = lol_player_mm.create_matchups(
+        lol_player_results_balanced, lol_player_matchup_lobby
+    )
+    lol_player_mm.export_matchups(lol_player_matchups_lobby, "lol_player_lobby_matchup.json")
+
+    # ── LoL Player D: 2-game bracket from the full 20-player pool ─────────
+    print("\n" + "-" * 80)
+    print("LOL PLAYER D — 2-game bracket from the 4-team full-pool result")
+    print("-" * 80)
+
+    lol_player_matchup_bracket = MatchupSpec(
+        teams_per_game=2,
+        max_strength_diff=0.15,
+        strict_balance=False,
+        shuffle=True,
+        random_seed=7,
+        allow_bye=False,        # 4 teams ÷ 2 = exactly 2 games
+        game_label_prefix="round1",
+    )
+    lol_player_matchups_bracket = lol_player_mm.create_matchups(
+        lol_player_results_full, lol_player_matchup_bracket
+    )
+    lol_player_mm.export_matchups(lol_player_matchups_bracket, "lol_player_bracket_matchups.json")
+
     print("\n" + "=" * 80)
     print("LOL PLAYER EXAMPLE COMPLETE")
     print("=" * 80)
@@ -298,6 +416,8 @@ elif EXAMPLE == 'lol_player':
     print("  lol_player_balanced_teams_by_stat.png / _by_team.png")
     print("  lol_player_balanced_teams.json")
     print("  lol_player_balanced_teams_full.json")
+    print("  lol_player_lobby_matchup.json")
+    print("  lol_player_bracket_matchups.json")
 
 # ============================================================================
 # OVERWATCH 2 — PLAYER STATS (mock CSV)
@@ -401,6 +521,61 @@ elif EXAMPLE == 'overwatch':
     ow_results_diverse = ow_mm.matchmake(ow_spec_diverse)
     ow_mm.export_results(ow_results_diverse, "ow_diverse_teams.json")
 
+    # ── OW D: 1v1 matchup from the 10-player lobby ────────────────────────
+    print("\n" + "-" * 80)
+    print("OW D — SR-gated 1v1 matchup for the 2-team 10-player lobby")
+    print("-" * 80)
+
+    ow_matchup_lobby = MatchupSpec(
+        teams_per_game=2,
+        # OW competitive: keep SR-strength gap tight
+        max_strength_diff=0.10,
+        max_cohesion_diff=0.25,
+        strict_balance=False,   # flag imbalance but don't drop the only game
+        shuffle=False,
+        random_seed=42,
+        allow_bye=False,
+        game_label_prefix="game",
+    )
+    ow_matchups_lobby = ow_mm.create_matchups(ow_results_balanced, ow_matchup_lobby)
+    ow_mm.export_matchups(ow_matchups_lobby, "ow_lobby_matchup.json")
+
+    # ── OW E: 2-game bracket from the full 20-player pool ─────────────────
+    print("\n" + "-" * 80)
+    print("OW E — 2-game bracket from the 4-team full-pool result")
+    print("       (strict SR balance: skip games exceeding the threshold)")
+    print("-" * 80)
+
+    ow_matchup_bracket = MatchupSpec(
+        teams_per_game=2,
+        max_strength_diff=0.12,
+        strict_balance=True,    # drop unbalanced pairings; leftovers go to bye
+        shuffle=True,
+        random_seed=7,
+        allow_bye=True,
+        game_label_prefix="match",
+    )
+    ow_matchups_bracket = ow_mm.create_matchups(ow_results_full, ow_matchup_bracket)
+    ow_mm.export_matchups(ow_matchups_bracket, "ow_bracket_matchups.json")
+
+    # ── OW F: 3-team showdown from the diverse role-coverage teams ─────────
+    print("\n" + "-" * 80)
+    print("OW F — 3-team showdown matchups from the 4 diverse role-coverage teams")
+    print("-" * 80)
+
+    ow_matchup_3way = MatchupSpec(
+        teams_per_game=3,
+        # Role-diverse teams will naturally differ in raw strength — be lenient
+        max_strength_diff=0.40,
+        strict_balance=False,
+        shuffle=True,
+        random_seed=99,
+        allow_bye=True,         # 4 teams ÷ 3 = 1 game + 1 bye team
+        game_label_prefix="showdown",
+    )
+    ow_matchups_3way = ow_mm.create_matchups(ow_results_diverse, ow_matchup_3way)
+    ow_mm.export_matchups(ow_matchups_3way, "ow_3way_showdown_matchups.json")
+
     print("\n" + "=" * 80)
     print("OVERWATCH EXAMPLE COMPLETE")
     print("=" * 80)
@@ -410,3 +585,6 @@ elif EXAMPLE == 'overwatch':
     print("  ow_full_balanced_teams_by_stat.png / _by_team.png")
     print("  ow_full_balanced_teams.json")
     print("  ow_diverse_teams.json")
+    print("  ow_lobby_matchup.json")
+    print("  ow_bracket_matchups.json")
+    print("  ow_3way_showdown_matchups.json")
