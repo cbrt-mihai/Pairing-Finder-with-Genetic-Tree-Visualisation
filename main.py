@@ -131,14 +131,106 @@ def _run_comparisons(az: MultiDimensionalAnalyzer) -> None:
     az.print_group_data(GROUP_B, group_name="Rek-Morde", top_n=TOP_N, print_all_features=False)
 
 
-def _finish(az: MultiDimensionalAnalyzer, results, title: str, save_name: str,
-            json_name: str, n_clusters: int = 8) -> None:
-    """Plot dendrogram and export results."""
+def _finish(
+    az: MultiDimensionalAnalyzer,
+    results,
+    title: str,
+    save_name: str,
+    json_name: str,
+    n_clusters: int = 8,
+    # ── sub-cluster options ───────────────────────────────────────────────────
+    depth: int = 2,
+    n_subclusters: int = None,
+    max_subclusters_per_level=None,
+) -> None:
+    """
+    Plot dendrogram, run hierarchical sub-cluster analysis, and export results.
+
+    Sub-cluster parameters
+    ----------------------
+    depth                    : Total hierarchy levels (1 = top only, 2 = top + 1
+                               sub-level, 3 = top + 2 sub-levels, …).
+    n_subclusters            : Fixed child count at every sub-level, or None for auto.
+    max_subclusters_per_level: int cap, 'auto', or None (see cluster_with_subclusters).
+    """
     dg = Dendrogram(az, results, title=title, save_path_name=save_name,
                     num_clusters=n_clusters)
     dg.create_plot_dendrogram()
+
+    # ── hierarchical sub-cluster analysis ────────────────────────────────────
+    print(f"\n{'─' * 80}")
+    depth_desc = (
+        "top-level only" if depth == 1
+        else f"{depth - 1} sub-level{'s' if depth - 1 > 1 else ''}"
+    )
+    mscpl_desc = (
+        str(max_subclusters_per_level)
+        if isinstance(max_subclusters_per_level, int)
+        else ("auto" if max_subclusters_per_level == 'auto' else "uncapped auto")
+    )
+    print(f"SUB-CLUSTER ANALYSIS  (depth={depth} [{depth_desc}], "
+          f"max_per_level={mscpl_desc})")
+    print(f"{'─' * 80}")
+
+    subcluster_tree = az.print_subclusters(
+        n_clusters=n_clusters,
+        n_subclusters=n_subclusters,
+        max_subclusters_per_level=max_subclusters_per_level,
+        depth=depth,
+        metric=METRIC,
+    )
+
+    # Attach the sub-cluster tree to results so it is included in the JSON export
+    results['subcluster_tree'] = subcluster_tree
+
     az.export_results(results, json_name)
     print(f"\n✓ Saved dendrogram '{save_name}' and '{json_name}'")
+
+
+def _finish_with_subclusters(
+    az: MultiDimensionalAnalyzer,
+    results,
+    title: str,
+    save_name: str,
+    json_name: str,
+    n_clusters: int = 8,
+    *,
+    depth: int = 2,
+    n_subclusters=None,
+    max_subclusters_per_level=None,
+    cluster_threshold=None,
+    subcluster_threshold=None,
+    metric: str = METRIC,
+) -> None:
+    """
+    Run the full dendrogram + export flow, then append a hierarchical
+    sub-cluster analysis on top.
+
+    Parameters mirror :meth:`_finish` for the dendrogram side and
+    :meth:`MultiDimensionalAnalyzer.print_subclusters` for the sub-cluster side.
+    """
+    # ── 1. Dendrogram + JSON export (existing flow) ───────────────────────────
+    _finish(az, results, title=title, save_name=save_name,
+            json_name=json_name, n_clusters=n_clusters)
+
+    # ── 2. Hierarchical sub-cluster analysis ─────────────────────────────────
+    depth_label = (
+        "top-level only" if depth == 1
+        else f"{depth - 1} sub-level{'s' if depth - 1 > 1 else ''}"
+    )
+    print(f"\n{'=' * 80}")
+    print(f"SUB-CLUSTER ANALYSIS  (depth={depth} → {depth_label})")
+    print(f"{'=' * 80}")
+
+    az.print_subclusters(
+        n_clusters=n_clusters,
+        n_subclusters=n_subclusters,
+        max_subclusters_per_level=max_subclusters_per_level,
+        depth=depth,
+        cluster_threshold=cluster_threshold,
+        subcluster_threshold=subcluster_threshold,
+        metric=metric,
+    )
 
 
 # ── example functions ─────────────────────────────────────────────────────────
@@ -372,6 +464,302 @@ def run_example_13() -> None:
     )
 
 
+# ── depth / max_subclusters_per_level examples (14–23) ───────────────────────
+
+def run_example_14() -> None:
+    """depth=1 — top-level clusters only, no sub-clustering at all."""
+    print("\n### EXAMPLE 14: depth=1 — top-level clusters only ###")
+    print("  The analysis stops after forming top-level clusters.")
+    print("  No sub-clustering is performed regardless of other parameters.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    result = az.print_subclusters(
+        n_clusters=6,
+        depth=1,        # <-- top-level only; subclusters dicts will be empty
+        metric=METRIC,
+    )
+
+    for cid, node in result.items():
+        assert node['subclusters'] == {}, \
+            f"Expected no subclusters for depth=1, got some in cluster {cid}"
+    print("\n✓ Confirmed: no sub-clusters produced at depth=1")
+
+
+def run_example_15() -> None:
+    """depth=2 (default), auto k — standard one sub-level behaviour."""
+    print("\n### EXAMPLE 15: depth=2, auto k (default) ###")
+    print("  depth=2 is the default: top-level clusters + one layer of sub-clusters.")
+    print("  Both k values are auto-detected via the elbow heuristic.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        depth=2,        # default — explicit here for clarity
+        metric=METRIC,
+    )
+
+
+def run_example_16() -> None:
+    """depth=2, max_subclusters_per_level=3 — hard integer cap per node."""
+    print("\n### EXAMPLE 16: depth=2, max_subclusters_per_level=3 ###")
+    print("  At most 3 sub-clusters are produced per top-level cluster,")
+    print("  regardless of what the elbow heuristic would suggest.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        depth=2,
+        max_subclusters_per_level=3,    # <-- integer cap
+        metric=METRIC,
+    )
+
+
+def run_example_17() -> None:
+    """depth=2, max_subclusters_per_level='auto' — explicit sqrt heuristic cap."""
+    print("\n### EXAMPLE 17: depth=2, max_subclusters_per_level='auto' ###")
+    print("  'auto' makes the sqrt-based heuristic cap explicit in the output.")
+    print("  Functionally equivalent to None but documents intent clearly.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        depth=2,
+        max_subclusters_per_level='auto',   # <-- explicit 'auto'
+        metric=METRIC,
+    )
+
+
+def run_example_18() -> None:
+    """depth=3, auto k — two layers of sub-clusters, all k auto-detected."""
+    print("\n### EXAMPLE 18: depth=3 — two sub-levels, auto k ###")
+    print("  depth=3 adds a second sub-clustering layer.")
+    print("  k is auto-detected independently at each node and each level.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        depth=3,        # top + sub-level 1 + sub-level 2
+        metric=METRIC,
+    )
+
+
+def run_example_19() -> None:
+    """depth=3, max_subclusters_per_level=2 — binary-like hierarchy."""
+    print("\n### EXAMPLE 19: depth=3, max_subclusters_per_level=2 (binary splits) ###")
+    print("  Every node at every sub-level splits into at most 2 children,")
+    print("  producing a compact binary-like tree.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        depth=3,
+        max_subclusters_per_level=2,    # <-- binary splits
+        metric=METRIC,
+    )
+
+
+def run_example_20() -> None:
+    """depth=3, fixed n_subclusters=3 at every level."""
+    print("\n### EXAMPLE 20: depth=3, n_subclusters=3 (fixed k at every sub-level) ###")
+    print("  Exactly 3 children are requested at every node at every sub-level.")
+    print("  Nodes too small to split 3-ways are clamped automatically.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        n_subclusters=3,    # <-- fixed k at every sub-level
+        depth=3,
+        metric=METRIC,
+    )
+
+
+def run_example_21() -> None:
+    """depth=3, n_subclusters=4 but cap=3 — cap overrides the fixed k."""
+    print("\n### EXAMPLE 21: depth=3, n_subclusters=4 but max_subclusters_per_level=3 ###")
+    print("  When both are set, effective k = min(n_subclusters, max_subclusters_per_level).")
+    print("  Here n_subclusters=4 but cap=3, so at most 3 children are produced.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=6,
+        n_subclusters=4,                # requested k
+        max_subclusters_per_level=3,    # effective cap wins → k=3
+        depth=3,
+        metric=METRIC,
+    )
+
+
+def run_example_22() -> None:
+    """depth=4, capped at 2 — three sub-levels, binary splits."""
+    print("\n### EXAMPLE 22: depth=4 — three sub-levels, max_subclusters_per_level=2 ###")
+    print("  depth=4 goes three layers deep below the top level.")
+    print("  The cap of 2 keeps the tree readable; small nodes stop recursing early.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        n_clusters=4,
+        depth=4,                        # top + 3 sub-levels
+        max_subclusters_per_level=2,
+        metric=METRIC,
+    )
+
+
+def run_example_23() -> None:
+    """depth=3, programmatic traversal of the returned nested dict."""
+    print("\n### EXAMPLE 23: depth=3 — programmatic access to the result dict ###")
+    print("  cluster_with_subclusters returns a nested dict.")
+    print("  This example shows how to traverse all three levels in code.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    result = az.cluster_with_subclusters(
+        n_clusters=6,
+        depth=3,
+        max_subclusters_per_level=3,
+        metric=METRIC,
+    )
+
+    print("\nProgrammatic traversal of the result dict:")
+    for cid, cluster_node in sorted(result.items()):
+        members = cluster_node['members']
+        print(f"\nCluster {cid}  ({len(members)} members): {', '.join(members)}")
+        for sid, sub_node in sorted(cluster_node['subclusters'].items()):
+            sub_members = sub_node['members']
+            print(f"  Sub-cluster {cid}.{sid}  ({len(sub_members)} members): {', '.join(sub_members)}")
+            for ssid, subsub_node in sorted(sub_node['subclusters'].items()):
+                ssub_members = subsub_node['members']
+                print(f"    Sub-sub-cluster {cid}.{sid}.{ssid}  ({len(ssub_members)} members): {', '.join(ssub_members)}")
+
+
+# ── full-flow sub-cluster examples (24–28) ────────────────────────────────────
+
+def run_example_24() -> None:
+    """Full flow: depth=2, auto k — dendrogram + one sub-level (default)."""
+    print("\n### EXAMPLE 24: Full flow — depth=2, auto k ###")
+    print("  Runs the complete analysis and dendrogram, then appends one layer")
+    print("  of sub-clustering with both k values auto-detected.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    results = az.feature_importance_analysis()
+    _run_comparisons(az)
+    _finish_with_subclusters(
+        az, results,
+        title="Champion Dendrogram — depth=2, auto k",
+        save_name="dendrogram_ex24_depth2_auto",
+        json_name="results_ex24_depth2_auto.json",
+        n_clusters=8,
+        depth=2,                        # top + one sub-level (default)
+    )
+
+
+def run_example_25() -> None:
+    """Full flow: depth=2, max_subclusters_per_level=3 — hard cap per node."""
+    print("\n### EXAMPLE 25: Full flow — depth=2, max_subclusters_per_level=3 ###")
+    print("  Runs the complete analysis and dendrogram, then appends one sub-level")
+    print("  capped at 3 children per top-level cluster.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    results = az.feature_importance_analysis()
+    _run_comparisons(az)
+    _finish_with_subclusters(
+        az, results,
+        title="Champion Dendrogram — depth=2, cap=3",
+        save_name="dendrogram_ex25_depth2_cap3",
+        json_name="results_ex25_depth2_cap3.json",
+        n_clusters=8,
+        depth=2,
+        max_subclusters_per_level=3,    # at most 3 sub-clusters per cluster
+    )
+
+
+def run_example_26() -> None:
+    """Full flow: depth=3, auto k — dendrogram + two sub-levels."""
+    print("\n### EXAMPLE 26: Full flow — depth=3, two sub-levels, auto k ###")
+    print("  Runs the complete analysis and dendrogram, then appends two layers")
+    print("  of sub-clustering with k auto-detected at every node.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    results = az.feature_importance_analysis()
+    _run_comparisons(az)
+    _finish_with_subclusters(
+        az, results,
+        title="Champion Dendrogram — depth=3, auto k",
+        save_name="dendrogram_ex26_depth3_auto",
+        json_name="results_ex26_depth3_auto.json",
+        n_clusters=8,
+        depth=3,                        # top + two sub-levels
+    )
+
+
+def run_example_27() -> None:
+    """Full flow: depth=3, max_subclusters_per_level=2 — binary tree."""
+    print("\n### EXAMPLE 27: Full flow — depth=3, binary splits (cap=2) ###")
+    print("  Runs the complete analysis and dendrogram, then appends two sub-levels")
+    print("  where every node splits into at most 2 children.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    results = az.feature_importance_analysis()
+    _run_comparisons(az)
+    _finish_with_subclusters(
+        az, results,
+        title="Champion Dendrogram — depth=3, binary cap=2",
+        save_name="dendrogram_ex27_depth3_binary",
+        json_name="results_ex27_depth3_binary.json",
+        n_clusters=8,
+        depth=3,
+        max_subclusters_per_level=2,    # binary-like splits
+    )
+
+
+def run_example_28() -> None:
+    """Full flow: depth=4, fixed n_subclusters=3, cap=3 — three sub-levels."""
+    print("\n### EXAMPLE 28: Full flow — depth=4, n_subclusters=3, cap=3 ###")
+    print("  Runs the complete analysis and dendrogram, then appends three sub-levels.")
+    print("  Each node requests exactly 3 children, also capped at 3 per level.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_by_name)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    results = az.feature_importance_analysis()
+    _run_comparisons(az)
+    _finish_with_subclusters(
+        az, results,
+        title="Champion Dendrogram — depth=4, fixed k=3",
+        save_name="dendrogram_ex28_depth4_fixed3",
+        json_name="results_ex28_depth4_fixed3.json",
+        n_clusters=6,
+        depth=4,                        # top + three sub-levels
+        n_subclusters=3,                # fixed 3 children at every sub-level
+        max_subclusters_per_level=3,    # cap matches — no surprise truncation
+    )
+
+
 # ── menu ──────────────────────────────────────────────────────────────────────
 
 EXAMPLES = {
@@ -383,11 +771,26 @@ EXAMPLES = {
     6:  (run_example_6,  "Step tuples (start, end, step)"),
     7:  (run_example_7,  "Mixed selectors: int+str+range+tuple"),
     8:  (run_example_8,  "5-item similarity tuples"),
-    9:  (run_example_9,  "Sub-clusters — fully automatic      [NEW]"),
-    10: (run_example_10, "Sub-clusters — stated k, auto sub   [NEW]"),
-    11: (run_example_11, "Sub-clusters — auto k, stated sub   [NEW]"),
-    12: (run_example_12, "Sub-clusters — both counts stated   [NEW]"),
-    13: (run_example_13, "Sub-clusters — custom thresholds    [NEW]"),
+    9:  (run_example_9,  "Sub-clusters — fully automatic"),
+    10: (run_example_10, "Sub-clusters — stated k, auto sub"),
+    11: (run_example_11, "Sub-clusters — auto k, stated sub"),
+    12: (run_example_12, "Sub-clusters — both counts stated"),
+    13: (run_example_13, "Sub-clusters — custom thresholds"),
+    14: (run_example_14, "depth=1: top-level clusters only"),
+    15: (run_example_15, "depth=2: one sub-level, auto k"),
+    16: (run_example_16, "depth=2: one sub-level, int cap=3"),
+    17: (run_example_17, "depth=2: one sub-level, 'auto' cap"),
+    18: (run_example_18, "depth=3: two sub-levels, auto k"),
+    19: (run_example_19, "depth=3: two sub-levels, binary cap=2"),
+    20: (run_example_20, "depth=3: two sub-levels, fixed k=3"),
+    21: (run_example_21, "depth=3: fixed k=4, cap=3 (cap wins)"),
+    22: (run_example_22, "depth=4: three sub-levels, binary cap=2"),
+    23: (run_example_23, "depth=3: programmatic traversal"),
+    24: (run_example_24, "Full flow — depth=2, auto k                [NEW]"),
+    25: (run_example_25, "Full flow — depth=2, cap=3                 [NEW]"),
+    26: (run_example_26, "Full flow — depth=3, two sub-levels, auto  [NEW]"),
+    27: (run_example_27, "Full flow — depth=3, binary cap=2          [NEW]"),
+    28: (run_example_28, "Full flow — depth=4, fixed k=3, cap=3      [NEW]"),
 }
 
 
@@ -400,10 +803,10 @@ def show_menu() -> int:
     print(f"{'=' * 80}")
 
     while True:
-        raw = input("Enter example number to run (1–13): ").strip()
+        raw = input("Enter example number to run (1–28): ").strip()
         if raw.isdigit() and int(raw) in EXAMPLES:
             return int(raw)
-        print(f"  ✗ Invalid choice '{raw}'. Please enter a number between 1 and 13.")
+        print(f"  ✗ Invalid choice '{raw}'. Please enter a number between 1 and 28.")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
 import csv
 import json
+import os
 import numpy as np
 from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
 from scipy.spatial.distance import pdist
 from typing import Any, Dict, List, Set, Tuple, Optional, Union
+
+import config as _config
 
 class MultiDimensionalAnalyzer:
     """
@@ -71,7 +74,8 @@ class MultiDimensionalAnalyzer:
         data = {}
         headers = []
 
-        with open(filename, 'r', encoding='utf8') as csv_file:
+        filepath = os.path.join(_config.INPUT_DIR, filename)
+        with open(filepath, 'r', encoding='utf8') as csv_file:
             reader = csv.reader(csv_file)
             headers = next(reader)[1:]  # Skip first column (name)
 
@@ -1537,10 +1541,12 @@ class MultiDimensionalAnalyzer:
             }
         }
 
-        with open(filename, 'w', encoding='utf8') as f:
+        os.makedirs(_config.OUTPUT_DIR, exist_ok=True)
+        filepath = os.path.join(_config.OUTPUT_DIR, filename)
+        with open(filepath, 'w', encoding='utf8') as f:
             json.dump(export_data, f, indent=2)
 
-        print(f"\n✓ Results exported to {filename}")
+        print(f"\n✓ Results exported to {filepath}")
 
     def analyze_feature_importance(self, cluster_id: int, clusters: Dict[int, List[str]]) -> Dict[str, float]:
         """
@@ -1667,65 +1673,405 @@ class MultiDimensionalAnalyzer:
         k = max(2, min(k, max_k))
         return k
 
+    def _build_tree_from_linkage(
+        self,
+        linkage_matrix: np.ndarray,
+        names: List[str],
+        depth: int,
+        current_depth: int,
+        path_label: str,
+        global_linkage: Optional[np.ndarray] = None,
+        global_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Recursively reconstruct the actual binary merge hierarchy from a linkage
+        matrix, up to *depth* levels.
+
+        When *global_linkage* and *global_names* are provided the method locates
+        the subtree root for the *names* subset within the **global** tree and
+        walks that, ensuring the hierarchy exactly matches the full dendrogram.
+        Otherwise it falls back to the supplied *linkage_matrix* (which was
+        recomputed on the subset alone and may differ).
+
+        Args:
+            linkage_matrix: Scipy linkage matrix (n-1 × 4) for the *names* subset.
+                            Used only when *global_linkage* is not provided.
+            names:          Leaf names for the subset (in linkage row order).
+            depth:          Total number of hierarchical levels to build.
+            current_depth:  Depth of *this* node (0-based).
+            path_label:     Human-readable label for the current node.
+            global_linkage: Optional full-dataset linkage matrix.
+            global_names:   Optional list of all leaf names (index = linkage leaf id).
+
+        Returns:
+            A node dict ``{'members': [...], 'subclusters': {...}}``.
+        """
+        # ── Choose which linkage to walk ──────────────────────────────────────
+        use_global = (
+            global_linkage is not None
+            and global_names is not None
+            and len(global_names) >= len(names)
+        )
+
+        if use_global:
+            lm = global_linkage
+            all_names = global_names
+            N = len(all_names)
+
+            def _get_members_g(node_id: int) -> List[str]:
+                if node_id < N:
+                    return [all_names[node_id]]
+                row = lm[node_id - N]
+                return _get_members_g(int(row[0])) + _get_members_g(int(row[1]))
+
+            target_set = set(names)
+
+            def _find_subtree_root(node_id: int) -> int:
+                """
+                Walk down from *node_id* to find the highest node whose full
+                member set equals *target_set*.  Returns that node_id.
+                """
+                if node_id < N:
+                    return node_id
+                members_here = set(_get_members_g(node_id))
+                if members_here == target_set:
+                    return node_id
+                row = lm[node_id - N]
+                left_id, right_id = int(row[0]), int(row[1])
+                left_set = set(_get_members_g(left_id))
+                right_set = set(_get_members_g(right_id))
+                if target_set <= left_set:
+                    return _find_subtree_root(left_id)
+                if target_set <= right_set:
+                    return _find_subtree_root(right_id)
+                # target spans both children — this node is the root
+                return node_id
+
+            global_root = 2 * N - 2
+            subtree_root = _find_subtree_root(global_root)
+
+            def _build(node_id: int, cdepth: int, label: str) -> Dict[str, Any]:
+                raw_members = _get_members_g(node_id)
+                # Filter to only the members that belong to this sub-cluster
+                members = [m for m in raw_members if m in target_set]
+                node: Dict[str, Any] = {'members': members, 'subclusters': {}}
+
+                if cdepth >= depth - 1 or node_id < N or len(members) <= 1:
+                    return node
+
+                row = lm[node_id - N]
+                left_id = int(row[0])
+                right_id = int(row[1])
+
+                left_members = [m for m in _get_members_g(left_id) if m in target_set]
+                right_members = [m for m in _get_members_g(right_id) if m in target_set]
+
+                # Drop empty sides (can happen if the global tree mixes clusters)
+                children = [(left_id, left_members), (right_id, right_members)]
+                children = [(cid, cm) for cid, cm in children if cm]
+
+                if len(children) < 2:
+                    # Only one real side — descend without splitting
+                    if children:
+                        return _build(children[0][0], cdepth, label)
+                    return node
+
+                indent = "  " * (cdepth + 2)
+                print(f"{indent}Sub-clusters at level {cdepth + 1}: 2 (dendrogram merge)")
+                for sid, (child_id, child_members) in enumerate(children, start=1):
+                    child_label = f"{label}.{sid}"
+                    print(f"{indent}  [{child_label}] {len(child_members)} member(s): {', '.join(child_members)}")
+                    node['subclusters'][sid] = _build(child_id, cdepth + 1, child_label)
+
+                return node
+
+            return _build(subtree_root, current_depth, path_label)
+
+        # ── Fallback: use the locally-recomputed linkage ──────────────────────
+        n = len(names)
+
+        def _get_members(node_id: int) -> List[str]:
+            if node_id < n:
+                return [names[node_id]]
+            row = linkage_matrix[node_id - n]
+            return _get_members(int(row[0])) + _get_members(int(row[1]))
+
+        def _build_local(node_id: int, cdepth: int, label: str) -> Dict[str, Any]:
+            members = _get_members(node_id)
+            node: Dict[str, Any] = {'members': members, 'subclusters': {}}
+
+            if cdepth >= depth - 1 or node_id < n:
+                return node
+
+            row = linkage_matrix[node_id - n]
+            left_id = int(row[0])
+            right_id = int(row[1])
+
+            left_members = _get_members(left_id)
+            right_members = _get_members(right_id)
+
+            indent = "  " * (cdepth + 2)
+            print(f"{indent}Sub-clusters at level {cdepth + 1}: 2 (dendrogram merge)")
+            for sid, (child_id, child_members) in enumerate(
+                [(left_id, left_members), (right_id, right_members)], start=1
+            ):
+                child_label = f"{label}.{sid}"
+                print(f"{indent}  [{child_label}] {len(child_members)} member(s): {', '.join(child_members)}")
+                node['subclusters'][sid] = _build_local(child_id, cdepth + 1, child_label)
+
+            return node
+
+        root_id = 2 * n - 2
+        return _build_local(root_id, current_depth, path_label)
+
+    def _build_cluster_tree(
+        self,
+        members: List[str],
+        data_source: Dict[str, List[float]],
+        depth: int,
+        current_depth: int,
+        n_subclusters: Optional[int],
+        max_subclusters_per_level: Union[int, str, None],
+        subcluster_threshold: Optional[float],
+        metric: str,
+        linkage_method: str,
+        path_label: str,
+        mode: str = 'flat',
+        global_linkage: Optional[np.ndarray] = None,
+        global_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Recursively build a cluster tree to a given depth.
+
+        Args:
+            members:                  Entity names at this node.
+            data_source:              Mapping of name -> feature vector.
+            depth:                    Total number of hierarchical levels to build
+                                      (1 = top-level only, 2 = top + one sub-level, …).
+            current_depth:            Depth of *this* node (0-based; 0 = top level).
+            n_subclusters:            Fixed number of child clusters, or ``None`` for
+                                      auto-detection.
+            max_subclusters_per_level: Hard cap on child clusters at every level.
+                                      Pass an ``int`` to cap, ``'auto'`` or ``None``
+                                      to leave uncapped.
+            subcluster_threshold:     Dendrogram height threshold for auto-detection.
+            metric:                   Pairwise distance metric.
+            linkage_method:           Linkage algorithm.
+            path_label:               Human-readable label for the current node used
+                                      in progress output (e.g. ``'1.2'``).
+
+        Returns:
+            A node dict::
+
+                {
+                    'members':     [list of entity names],
+                    'subclusters': {child_id: <node dict>, ...}   # empty at leaves
+                }
+        """
+        node: Dict[str, Any] = {'members': list(members), 'subclusters': {}}
+
+        # Stop recursing if we've reached the requested depth or the cluster is trivial.
+        if current_depth >= depth - 1 or len(members) <= 1:
+            return node
+
+        # ── Build vectors for this subset ─────────────────────────────────────
+        sub_vecs = np.array([data_source[m] for m in members], dtype=float)
+        if np.any(~np.isfinite(sub_vecs)):
+            sub_vecs = np.nan_to_num(sub_vecs, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if metric == 'cosine':
+            sub_norms = np.linalg.norm(sub_vecs, axis=1, keepdims=True)
+            zmask = (sub_norms == 0).flatten()
+            if zmask.any():
+                sub_vecs[zmask] += 1e-10
+
+        # ── Build linkage ─────────────────────────────────────────────────────
+        if linkage_method == 'ward':
+            sub_linkage = linkage(sub_vecs, method='ward')
+        else:
+            sub_dists = pdist(sub_vecs, metric=metric)
+            sub_dists = np.nan_to_num(sub_dists, nan=1.0, posinf=1.0, neginf=1.0)
+            sub_linkage = linkage(sub_dists, method=linkage_method)
+
+        # ── Dendrogram mode: walk actual merge tree ───────────────────────────
+        if mode == 'dendrogram':
+            return self._build_tree_from_linkage(
+                sub_linkage, members, depth, current_depth, path_label,
+                global_linkage=global_linkage,
+                global_names=global_names,
+            )
+
+        # ── Determine k for this level ────────────────────────────────────────
+        M = len(members)
+
+        # Resolve the effective max cap for this level.
+        if isinstance(max_subclusters_per_level, int):
+            level_max_k = max(1, min(max_subclusters_per_level, M))
+        else:
+            # 'auto' or None → use sqrt heuristic as the natural upper bound
+            level_max_k = min(M, max(2, int(np.sqrt(M))))
+
+        if n_subclusters is not None:
+            k = max(1, min(n_subclusters, level_max_k))
+            k_src = f"stated={n_subclusters}, capped={level_max_k}"
+        else:
+            k = self._auto_detect_k(
+                sub_linkage,
+                max_k=level_max_k,
+                threshold=subcluster_threshold,
+            )
+            k_src = (
+                f"threshold={subcluster_threshold}"
+                if subcluster_threshold is not None
+                else f"elbow heuristic, max_k={level_max_k}"
+            )
+
+        k = min(k, M)
+
+        indent = "  " * (current_depth + 2)
+        if k <= 1 or M <= 1:
+            # Everything stays in one child node — no further split worth making.
+            node['subclusters'][1] = self._build_cluster_tree(
+                members, data_source, depth, current_depth + 1,
+                n_subclusters, max_subclusters_per_level,
+                subcluster_threshold, metric, linkage_method,
+                f"{path_label}.1",
+                mode=mode,
+                global_linkage=global_linkage if mode == 'dendrogram' else None,
+                global_names=global_names if mode == 'dendrogram' else None,
+            )
+            print(f"{indent}Sub-clusters at level {current_depth + 1}: 1 (trivial)")
+        else:
+            sub_labels = fcluster(sub_linkage, k, criterion='maxclust')
+            child_map: Dict[int, List[str]] = {}
+            for m, sl in zip(members, sub_labels):
+                child_map.setdefault(int(sl), []).append(m)
+            print(f"{indent}Sub-clusters at level {current_depth + 1}: {len(child_map)} ({k_src})")
+
+            for sid in sorted(child_map.keys()):
+                child_members = child_map[sid]
+                child_label = f"{path_label}.{sid}"
+                print(f"{indent}  [{child_label}] {len(child_members)} member(s): {', '.join(child_members)}")
+                node['subclusters'][sid] = self._build_cluster_tree(
+                    child_members, data_source, depth, current_depth + 1,
+                    n_subclusters, max_subclusters_per_level,
+                    subcluster_threshold, metric, linkage_method,
+                    child_label,
+                    mode=mode,
+                    global_linkage=global_linkage if mode == 'dendrogram' else None,
+                    global_names=global_names if mode == 'dendrogram' else None,
+                )
+
+        return node
+
     def cluster_with_subclusters(
         self,
         n_clusters: Optional[int] = None,
         n_subclusters: Optional[int] = None,
+        max_subclusters_per_level: Union[int, str, None] = None,
+        depth: int = 2,
         cluster_threshold: Optional[float] = None,
         subcluster_threshold: Optional[float] = None,
         metric: str = 'cosine',
         linkage_method: str = 'average',
         use_normalized: bool = True,
+        mode: str = 'flat',
     ) -> Dict[int, Dict[str, Any]]:
         """
-        Cluster entities into top-level clusters and, within each, into
-        sub-clusters.
+        Cluster entities into a hierarchy of configurable depth.
 
-        All four combinations of stated / auto-detected counts are supported:
+        Parameters
+        ----------
+        n_clusters : int or None
+            Number of top-level clusters.  ``None`` → auto-detect.
+        n_subclusters : int or None
+            Fixed number of child clusters at *every* sub-level, or ``None``
+            to auto-detect independently for each node.
+        max_subclusters_per_level : int, ``'auto'``, or None
+            Hard cap on the number of child clusters allowed at **any** level
+            below the top level.
 
-        +--------------------------+------------------------------+-----------------------------------------+
-        | n_clusters               | n_subclusters                | Behaviour                               |
-        +==========================+==============================+=========================================+
-        | ``None`` (auto)          | ``None`` (auto)              | Both levels auto-detected               |
-        | ``None`` (auto)          | ``int``                      | Clusters auto, sub-clusters fixed       |
-        | ``int``                  | ``None`` (auto)              | Clusters fixed, sub-clusters auto       |
-        | ``int``                  | ``int``                      | Both fixed                              |
-        +--------------------------+------------------------------+-----------------------------------------+
+            * ``int``    – cap each level at this many sub-clusters.
+            * ``'auto'`` – cap derived from ``ceil(sqrt(node_size))`` (same as the
+                           uncapped auto heuristic, but made explicit).
+            * ``None``   – no extra cap beyond the auto heuristic (default).
+        depth : int
+            Total number of hierarchical levels to produce.
 
-        Thresholds provide an alternative way to steer auto-detection:
+            * ``1`` – top-level clusters only (no sub-clusters).
+            * ``2`` – top-level + one layer of sub-clusters  *(default)*.
+            * ``3`` – top-level + two layers of sub-clusters.
+            * … and so on.
 
-        * ``cluster_threshold``    – dendrogram height at which to cut for top-level
-                                     clusters when *n_clusters* is ``None``.
-        * ``subcluster_threshold`` – dendrogram height at which to cut for
-                                     sub-clusters when *n_subclusters* is ``None``.
+            Nodes that are too small to split further stop recursing early.
+        cluster_threshold : float or None
+            Dendrogram height threshold for top-level auto-detection.
+        subcluster_threshold : float or None
+            Dendrogram height threshold for sub-level auto-detection.
+        metric : str
+            Pairwise distance metric (``'cosine'``, ``'euclidean'``, …).
+        linkage_method : str
+            Linkage algorithm (``'average'``, ``'ward'``, …).
+        use_normalized : bool
+            If ``True`` (default) cluster on normalized vectors; otherwise use
+            raw vectors.
+                        mode : str
+            Sub-cluster splitting strategy:
 
-        Args:
-            n_clusters:           Number of top-level clusters, or ``None`` to
-                                  auto-detect.
-            n_subclusters:        Number of sub-clusters *per cluster*, or ``None``
-                                  to auto-detect independently for each cluster.
-            cluster_threshold:    Height threshold for top-level auto-detection.
-            subcluster_threshold: Height threshold for sub-cluster auto-detection.
-            metric:               Pairwise distance metric (``'cosine'``,
-                                  ``'euclidean'``, …).
-            linkage_method:       Linkage algorithm (``'average'``, ``'ward'``, …).
-            use_normalized:       If ``True`` (default), cluster on normalized
-                                  vectors; otherwise use raw vectors.
+            * ``'flat'`` *(default)* – original behaviour: use ``fcluster`` with
+              ``maxclust`` at each level, grouping members into *k* flat buckets.
+              Quick and controllable but collapses internal dendrogram branching.
+            * ``'dendrogram'`` – walk the **actual binary merge tree** produced by
+              the linkage algorithm, so every intermediate branch is preserved
+              exactly as shown in the dendrogram.  This means sub-clusters of
+              size 2 (or any internal node) are faithfully represented, e.g.
+              ``(Ambessa, Lee Sin)`` forms its own node before merging with
+              ``Shen``.  *n_subclusters*, *max_subclusters_per_level*, and
+              *subcluster_threshold* are ignored in this mode; *depth* still
+              controls how many levels to unroll.
 
-        Returns:
-            Nested dict::
+        Returns
+        -------
+        dict
+            Arbitrarily nested dict::
 
                 {
                   cluster_id: {
-                    'members':     [list of entity names],
+                    'members':     [entity names at this node],
                     'subclusters': {
-                      subcluster_id: [list of entity names],
+                      child_id: {
+                        'members': [...],
+                        'subclusters': { ... }   # empty at leaves
+                      },
                       ...
                     }
                   },
                   ...
                 }
+
+        Examples
+        --------
+        Top-level only::
+
+            analyzer.cluster_with_subclusters(depth=1)
+
+        Two levels, auto k, max 5 sub-clusters per node::
+
+            analyzer.cluster_with_subclusters(depth=2, max_subclusters_per_level=5)
+
+        Three levels, fixed 4 top-level clusters, auto sub-clusters::
+
+            analyzer.cluster_with_subclusters(n_clusters=4, depth=3)
+
+        Three levels, fixed 4 top-level, max 3 sub-clusters per sub-level::
+
+            analyzer.cluster_with_subclusters(n_clusters=4, depth=3, max_subclusters_per_level=3)
         """
+        if depth < 1:
+            raise ValueError(f"depth must be >= 1, got {depth}.")
+        if isinstance(max_subclusters_per_level, int) and max_subclusters_per_level < 1:
+            raise ValueError(f"max_subclusters_per_level must be >= 1 when an int, got {max_subclusters_per_level}.")
+
         data_source = self.normalized_data if use_normalized else self.data
         if not data_source:
             raise ValueError("No data loaded. Call load_data_from_csv() or load_data_from_dict() first.")
@@ -1765,6 +2111,17 @@ class MultiDimensionalAnalyzer:
             label = f"threshold={cluster_threshold}" if cluster_threshold is not None else "elbow heuristic"
             print(f"  Top-level clusters: {k_top} (auto-detected via {label})")
 
+        depth_label = (
+            "top-level only" if depth == 1
+            else f"{depth - 1} sub-level{'s' if depth - 1 > 1 else ''}"
+        )
+        mscpl_label = (
+            str(max_subclusters_per_level)
+            if isinstance(max_subclusters_per_level, int)
+            else ("auto" if max_subclusters_per_level == 'auto' else "uncapped")
+        )
+        print(f"  Depth: {depth} ({depth_label})  |  max sub-clusters/level: {mscpl_label}  |  mode: {mode}")
+
         # ── Form top-level flat clusters ──────────────────────────────────────
         if N <= 1:
             top_labels = np.ones(N, dtype=int)
@@ -1772,10 +2129,10 @@ class MultiDimensionalAnalyzer:
             top_labels = fcluster(top_linkage, k_top, criterion='maxclust')
 
         top_cluster_map: Dict[int, List[str]] = {}
-        for name, label in zip(names, top_labels):
-            top_cluster_map.setdefault(int(label), []).append(name)
+        for name, lbl in zip(names, top_labels):
+            top_cluster_map.setdefault(int(lbl), []).append(name)
 
-        # ── Build sub-clusters within each top-level cluster ──────────────────
+        # ── Recursively build sub-clusters ────────────────────────────────────
         print(f"\n{'=' * 80}")
         print("CLUSTERING WITH SUB-CLUSTERS")
         print(f"{'=' * 80}")
@@ -1784,69 +2141,23 @@ class MultiDimensionalAnalyzer:
 
         for cid in sorted(top_cluster_map.keys()):
             members = top_cluster_map[cid]
-            print(f"\n  Cluster {cid}: {len(members)} member(s)")
+            print(f"\n  Cluster {cid}: {len(members)} member(s) → {', '.join(members)}")
 
-            sub_map: Dict[int, List[str]] = {}
-
-            if len(members) <= 1:
-                # Trivial cluster – single sub-cluster
-                sub_map[1] = list(members)
-            else:
-                # Vectors for this cluster
-                sub_vecs = np.array([data_source[m] for m in members], dtype=float)
-                if np.any(~np.isfinite(sub_vecs)):
-                    sub_vecs = np.nan_to_num(sub_vecs, nan=0.0, posinf=0.0, neginf=0.0)
-
-                if metric == 'cosine':
-                    sub_norms = np.linalg.norm(sub_vecs, axis=1, keepdims=True)
-                    zmask = (sub_norms == 0).flatten()
-                    if zmask.any():
-                        sub_vecs[zmask] += 1e-10
-
-                if linkage_method == 'ward':
-                    sub_linkage = linkage(sub_vecs, method='ward')
-                else:
-                    sub_dists = pdist(sub_vecs, metric=metric)
-                    sub_dists = np.nan_to_num(sub_dists, nan=1.0, posinf=1.0, neginf=1.0)
-                    sub_linkage = linkage(sub_dists, method=linkage_method)
-
-                # Determine sub-cluster count
-                M = len(members)
-                if n_subclusters is not None:
-                    k_sub = max(1, min(n_subclusters, M))
-                    sub_label_src = "stated"
-                else:
-                    k_sub = self._auto_detect_k(
-                        sub_linkage,
-                        max_k=min(M, max(2, int(np.sqrt(M)))),
-                        threshold=subcluster_threshold,
-                    )
-                    sub_label_src = (
-                        f"threshold={subcluster_threshold}"
-                        if subcluster_threshold is not None
-                        else "elbow heuristic"
-                    )
-
-                # Clamp to avoid requesting more clusters than members
-                k_sub = min(k_sub, M)
-
-                if k_sub <= 1 or M <= 1:
-                    sub_map[1] = list(members)
-                    print(f"    Sub-clusters: 1 (all members in one sub-cluster)")
-                else:
-                    sub_labels = fcluster(sub_linkage, k_sub, criterion='maxclust')
-                    for m, sl in zip(members, sub_labels):
-                        sub_map.setdefault(int(sl), []).append(m)
-                    print(f"    Sub-clusters: {len(sub_map)} (auto={n_subclusters is None}, src={sub_label_src})")
-
-            for sid in sorted(sub_map.keys()):
-                sub_members = sub_map[sid]
-                print(f"      Sub-cluster {cid}.{sid}: {len(sub_members)} member(s) → {', '.join(sub_members)}")
-
-            result[cid] = {
-                'members': members,
-                'subclusters': sub_map,
-            }
+            result[cid] = self._build_cluster_tree(
+                members=members,
+                data_source=data_source,
+                depth=depth,
+                current_depth=0,
+                n_subclusters=n_subclusters,
+                max_subclusters_per_level=max_subclusters_per_level,
+                subcluster_threshold=subcluster_threshold,
+                metric=metric,
+                linkage_method=linkage_method,
+                path_label=str(cid),
+                mode=mode,
+                global_linkage=top_linkage if mode == 'dendrogram' else None,
+                global_names=names if mode == 'dendrogram' else None,
+            )
 
         return result
 
@@ -1854,41 +2165,79 @@ class MultiDimensionalAnalyzer:
         self,
         n_clusters: Optional[int] = None,
         n_subclusters: Optional[int] = None,
+        max_subclusters_per_level: Union[int, str, None] = None,
+        depth: int = 2,
         cluster_threshold: Optional[float] = None,
         subcluster_threshold: Optional[float] = None,
         metric: str = 'cosine',
         linkage_method: str = 'average',
+        mode: str = 'flat',
     ) -> Dict[int, Dict[str, Any]]:
         """
         Convenience wrapper around :meth:`cluster_with_subclusters` that runs the
-        analysis and pretty-prints a compact summary.
+        analysis and pretty-prints a compact indented summary.
 
-        All parameters are forwarded unchanged — see
-        :meth:`cluster_with_subclusters` for full documentation.
+        Parameters
+        ----------
+        n_clusters : int or None
+            Number of top-level clusters.  ``None`` → auto-detect.
+        n_subclusters : int or None
+            Fixed number of child clusters at every sub-level, or ``None`` for
+            auto-detection.
+        max_subclusters_per_level : int, ``'auto'``, or None
+            Hard cap on child clusters at any level below the top level.
+            See :meth:`cluster_with_subclusters` for full details.
+        depth : int
+            Total number of hierarchical levels (1 = top only, 2 = top + 1
+            sub-level, 3 = top + 2 sub-levels, …).
+        cluster_threshold : float or None
+            Dendrogram height threshold for top-level auto-detection.
+        subcluster_threshold : float or None
+            Dendrogram height threshold for sub-level auto-detection.
+        metric : str
+            Pairwise distance metric.
+        linkage_method : str
+            Linkage algorithm.
+        mode : str
+            ``'flat'`` (default, original behaviour) or ``'dendrogram'`` to
+            faithfully reflect the actual binary merge hierarchy.  See
+            :meth:`cluster_with_subclusters` for full details.
 
-        Returns:
+        Returns
+        -------
+        dict
             The same nested dict returned by :meth:`cluster_with_subclusters`.
         """
         result = self.cluster_with_subclusters(
             n_clusters=n_clusters,
             n_subclusters=n_subclusters,
+            max_subclusters_per_level=max_subclusters_per_level,
+            depth=depth,
             cluster_threshold=cluster_threshold,
             subcluster_threshold=subcluster_threshold,
             metric=metric,
             linkage_method=linkage_method,
+            mode=mode,
         )
 
         print(f"\n{'=' * 80}")
         print("SUB-CLUSTER SUMMARY")
         print(f"{'=' * 80}")
+
+        def _print_node(node: Dict[str, Any], label: str, indent: str) -> None:
+            members = node['members']
+            sub = node['subclusters']
+            member_str = ', '.join(members)
+            if not sub:
+                # Leaf node
+                print(f"{indent}[{label}] ({len(members)} members): {member_str}")
+            else:
+                print(f"{indent}[{label}] ({len(members)} members total)")
+                for sid in sorted(sub.keys()):
+                    _print_node(sub[sid], f"{label}.{sid}", indent + "  └─ ")
+
         for cid in sorted(result.keys()):
-            info = result[cid]
-            members = info['members']
-            sub_map = info['subclusters']
-            print(f"\nCluster {cid}  ({len(members)} members total)")
-            for sid in sorted(sub_map.keys()):
-                sub_members = sub_map[sid]
-                print(f"  └─ Sub-cluster {cid}.{sid}  ({len(sub_members)} members): {', '.join(sub_members)}")
+            _print_node(result[cid], str(cid), "")
 
         return result
 

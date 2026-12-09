@@ -1,4 +1,4 @@
-# MultiDimensionalAnalyzer — Comprehensive Documentation
+# MultiDimensionalAnalyzer & Matchmaker — Documentation
 
 ## Overview
 
@@ -10,14 +10,18 @@ Key capabilities:
 - Rich pairwise and group-level comparison with per-feature breakdowns
 - Beautiful dendrogram visualizations with flat-cluster coloring, colorblind-safe palettes, and auto-scaling
 - Auto-inference of categories when none are specified
+- Team matchmaking (`Matchmaker` and `MatchmakerSpec`) for `balanced`, `similar`, or `diverse` rosters with feature/category weighting and swap refinement
+- Game matchup generation (`MatchupSpec`) supporting `sequential`, `optimal`, and `rival` pairing strategies across 1v1 and multi-team (e.g., 3-way FFA) formats
 
-The toolkit is split across two modules:
+The toolkit is split across three modules:
 
 | File | Purpose |
 |---|---|
 | `MultiDimensionalAnalyzerClass.py` | Core analysis: loading, normalizing, clustering, comparing, exporting |
+| `MatchmakerClass.py` | Team formation (`Matchmaker`, `MatchmakerSpec`) and game pairing (`MatchupSpec`) |
 | `Dendrogram.py` | Visualization: plotting and saving dendrograms with advanced color options |
 | `main.py` | Example entry-point showing end-to-end usage |
+| `matchmaker_example.py` | End-to-end team and matchup examples across Hunt: Showdown, League of Legends, and Overwatch 2 |
 
 ---
 
@@ -34,14 +38,16 @@ The toolkit is split across two modules:
 9. [Finding Similar Entities](#finding-similar-entities)
 10. [Comparing Entities and Groups](#comparing-entities-and-groups)
 11. [Feature Importance Analysis](#feature-importance-analysis)
-12. [Dendrogram Visualization](#dendrogram-visualization)
-13. [Exporting Results](#exporting-results)
-14. [API Reference](#api-reference)
-15. [Common Use Cases](#common-use-cases)
-16. [Extending the Tool](#extending-the-tool)
-17. [Troubleshooting](#troubleshooting)
-18. [Best Practices](#best-practices)
-19. [Version History](#version-history)
+12. [Team Matchmaking (`Matchmaker` & `MatchmakerSpec`)](#team-matchmaking-matchmaker--matchmakerspec)
+13. [Game Matchups & Pairing Strategies (`MatchupSpec`)](#game-matchups--pairing-strategies-matchupspec)
+14. [Dendrogram Visualization](#dendrogram-visualization)
+15. [Exporting Results](#exporting-results)
+16. [API Reference](#api-reference)
+17. [Common Use Cases](#common-use-cases)
+18. [Extending the Tool](#extending-the-tool)
+19. [Troubleshooting](#troubleshooting)
+20. [Best Practices](#best-practices)
+21. [Version History](#version-history)
 
 ---
 ## Quick Start
@@ -458,6 +464,77 @@ def export_similarity_matrix(self, filename="similarity_matrix.csv"):
     
     print(f"✓ Similarity matrix exported to {filename}")
 ```
+## Team Matchmaking (`Matchmaker` & `MatchmakerSpec`)
+
+`Matchmaker` wraps a normalized `MultiDimensionalAnalyzer` to partition entities into teams via a greedy initialization followed by pairwise swap refinement (`refine_swaps`).
+
+### Key `MatchmakerSpec` Options
+- `n_teams`: Number of teams to form (`>= 1`).
+- `team_size` or `team_sizes`: Fixed size per team (e.g., `team_size=5`), explicit list of sizes per team (e.g., `team_sizes=[3, 3, 4]`), or omitted to divide the pool evenly.
+- `objective`:
+  - `'balanced'`: Minimizes variation in team centroid distances so teams have comparable overall strength.
+  - `'similar'`: Minimizes average within-team pairwise distance so teammates share similar profiles.
+  - `'diverse'`: Maximizes within-team spread so each team mixes varied profiles/roles.
+- `feature_weights` / `category_weights`: Optional dictionaries scaling feature importance (`1.0` default; normalized to sum to `1.0`).
+- `entity_pool`, `exclude_entities`, `fixed_assignments`: Control which entities participate and lock specific members into numbered teams (`1..n_teams`).
+- `metric`: `'euclidean'` or `'cosine'`.
+- `random_seed`, `refine_swaps`, `normalize_method`: Reproducibility, swap iterations, and optional re-normalization before matchmaking.
+
+```python
+mm = Matchmaker(analyzer)
+spec = MatchmakerSpec(
+    n_teams=4,
+    team_size=5,
+    objective="balanced",
+    metric="euclidean",
+    feature_weights={"MMR": 4.0, "Win Rate": 3.0},
+    refine_swaps=2000,
+    random_seed=42,
+)
+results = mm.matchmake(spec)
+mm.export_results(results, "matchmake_results.json")
+```
+
+---
+
+## Game Matchups & Pairing Strategies (`MatchupSpec`)
+
+`Matchmaker.create_matchups(results, spec)` arranges the formed teams from `matchmake()` into multi-team games (`teams_per_game >= 2`), evaluates `strength_diff` and `cohesion_diff`, flags or skips imbalances when `max_strength_diff` or `max_cohesion_diff` are set, and places leftover teams into `bye_teams` when `allow_bye=True`.
+
+### Pairing Strategies (`pairing_strategy`)
+1. **`"sequential"` (default)**: Shuffles team IDs (when `shuffle=True`) and slices them into consecutive groups of `teams_per_game`. Fast baseline behavior.
+2. **`"optimal"`**: Evaluates candidate groups of `teams_per_game` teams by combined tolerance-normalized strength and cohesion spread, then greedily selects non-overlapping groups with the lowest cost to minimize imbalanced matchups. Works for any `teams_per_game` (1v1, 3-way FFA, etc.).
+3. **`"rival"`**: Scores candidate groups by `cohesion_spread / (strength_spread + eps)` to pair teams that are close in raw `strength` but far apart in `internal_cohesion` (high-drama style clashes). Works for any `teams_per_game`.
+
+### Matchup Examples
+
+```python
+# Globally balanced 1v1 matchups
+optimal_spec = MatchupSpec(
+    teams_per_game=2,
+    pairing_strategy="optimal",
+    max_strength_diff=0.20,
+    max_cohesion_diff=0.15,
+    strict_balance=False,
+    random_seed=42,
+    game_label_prefix="optimal_match",
+)
+optimal_matchups = mm.create_matchups(results, optimal_spec)
+mm.export_matchups(optimal_matchups, "optimal_matchups.json")
+
+# High-drama rival matchups (close strength, contrasting cohesion)
+rival_spec = MatchupSpec(
+    teams_per_game=2,
+    pairing_strategy="rival",
+    random_seed=42,
+    game_label_prefix="rival_match",
+)
+rival_matchups = mm.create_matchups(results, rival_spec)
+mm.export_matchups(rival_matchups, "rival_matchups.json")
+```
+
+---
+
 ## API Reference
 ### Class: `MultiDimensionalAnalyzer`
 #### Constructor

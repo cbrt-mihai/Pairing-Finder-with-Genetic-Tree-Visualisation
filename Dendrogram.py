@@ -1,8 +1,11 @@
+import os
 from typing import List, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.cluster.hierarchy import fcluster, dendrogram
+
+import config as _config
 
 
 class ColorOptions:
@@ -57,12 +60,16 @@ class Dendrogram:
         print("GENERATING DENDROGRAM")
         print("=" * 80)
 
+        os.makedirs(_config.OUTPUT_DIR, exist_ok=True)
+        out = _config.OUTPUT_DIR
+        save_base = os.path.join(out, self.save_path_name)
+
         # Default (average linkage) dendrogram
         self.plot_dendrogram(
             self.results['full_linkage'],
             self.results['names'],
             title=self.title,
-            save_path=f"{self.save_path_name}.png",
+            save_path=f"{save_base}.png",
             show=False
         )
 
@@ -85,24 +92,24 @@ class Dendrogram:
                 self.results['full_linkage'],
                 self.results['names'],
                 title=f"{self.title} (Flat-cluster Colors)",
-                save_path=f"{self.save_path_name}_custom.png",
+                save_path=f"{save_base}_custom.png",
                 color_by='flat',
                 n_clusters=self.num_clusters,
                 palette=palette
             )
-            print(f"✓ Saved custom-colored dendrogram to {self.save_path_name}_custom.png")
+            print(f"✓ Saved custom-colored dendrogram to {save_base}_custom.png")
             # Also generate a version using the maximally-distinct palette for comparison
             try:
                 self.plot_dendrogram(
                     self.results['full_linkage'],
                     self.results['names'],
                     title=f"{self.title} (Distinct Palette)",
-                    save_path=f"{self.save_path_name}_distinct.png",
+                    save_path=f"{save_base}_distinct.png",
                     color_by='flat',
                     n_clusters=self.num_clusters,
                     palette_name='distinct'
                 )
-                print(f"✓ Saved distinct-palette dendrogram to {self.save_path_name}_distinct.png")
+                print(f"✓ Saved distinct-palette dendrogram to {save_base}_distinct.png")
             except Exception as e:
                 print(f"Error generating distinct-palette dendrogram: {e}")
         except Exception as e:
@@ -123,7 +130,7 @@ class Dendrogram:
                 try:
                     cat_linkage, cat_names = pair
                     safe_cat = category.replace(' ', '_')
-                    fname_base = f"dendrogram_{safe_cat}"
+                    fname_base = os.path.join(out, f"dendrogram_{safe_cat}")
 
                     # Default dendrogram for the category
                     self.plot_dendrogram(
