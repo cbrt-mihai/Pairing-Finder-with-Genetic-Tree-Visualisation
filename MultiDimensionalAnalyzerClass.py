@@ -448,8 +448,15 @@ class MultiDimensionalAnalyzer:
 
             linkage_matrix = linkage(distances, method=linkage_method)
 
+        # Resolve n_clusters to a concrete integer before calling fcluster
+        if n_clusters is None:
+            n_clusters = self._auto_detect_k(
+                linkage_matrix,
+                max_k=min(len(names), max(2, int(np.sqrt(len(names))))),
+            )
+
         # Form flat clusters on the representative items
-        cluster_labels = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+        cluster_labels = fcluster(linkage_matrix, int(n_clusters), criterion='maxclust')
 
         # Group representative names by cluster
         rep_clusters = {}
@@ -561,7 +568,7 @@ class MultiDimensionalAnalyzer:
         n_clusters = min(n_clusters, len(names))
 
         linkage_matrix = linkage(distances, method='average')
-        cluster_labels = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+        cluster_labels = fcluster(linkage_matrix, int(n_clusters), criterion='maxclust')
 
         # Group representative names by cluster, then expand back to originals
         rep_clusters = {}

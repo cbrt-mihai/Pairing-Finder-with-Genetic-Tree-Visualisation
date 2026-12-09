@@ -96,7 +96,7 @@ category_definitions_mixed = {
     'Movement':      ['Move Speed', 4],     # 'Move Speed' and index 4 are the same → deduplicated
 }
 
-category_definitions = None   # ← replace with a dict or leave as None for auto-detect
+category_definitions = category_definitions_by_name   # ← replace with a dict or leave as None for auto-detect
 
 # ── 3. Normalization ──────────────────────────────────────────────────────────
 # Method used to normalize feature values before analysis.
@@ -114,15 +114,15 @@ NUM_AUTO_CATEGORIES = 8
 # ── 5. Similarity / comparison settings ──────────────────────────────────────
 # Distance metric for similarity calculations.
 # Common options: 'euclidean', 'cosine', 'manhattan'
-METRIC = 'euclidean'
+METRIC = 'manhattan'
 
 # Number of nearest neighbours to show in similarity queries.
-TOP_N = 5
+TOP_N = 15
 
 # ── 6. Clustering settings ────────────────────────────────────────────────────
 # Number of top-level clusters for the dendrogram and sub-cluster analysis.
 # Set to None to have the elbow heuristic choose automatically.
-N_CLUSTERS = 8
+N_CLUSTERS = None
 
 # ── 7. Sub-cluster settings ───────────────────────────────────────────────────
 # depth: total hierarchy levels.
@@ -130,7 +130,7 @@ N_CLUSTERS = 8
 #   2 → top level + one sub-level  (default)
 #   3 → top level + two sub-levels
 #   4 → top level + three sub-levels
-DEPTH = 2
+DEPTH = 5
 
 # n_subclusters: fixed number of children at every sub-level.
 # Set to None to auto-detect per node using the elbow heuristic.
@@ -199,6 +199,7 @@ def run_analysis() -> None:
         subcluster_depth=DEPTH,
         metric=METRIC,
         norm_method=NORMALIZATION_METHOD,
+        sample_pairs=TOP_N,
         n_subclusters=N_SUBCLUSTERS,
         max_subclusters_per_level=MAX_SUBCLUSTERS_PER_LEVEL,
         dendrogram_title=DENDROGRAM_TITLE,
