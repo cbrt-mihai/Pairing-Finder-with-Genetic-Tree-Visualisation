@@ -9,6 +9,7 @@ For a full showcase of every feature and parameter, see mda_examples.py:
 
 from MultiDimensionalAnalyzerClass import MultiDimensionalAnalyzer
 from Dendrogram import Dendrogram
+from comprehensive_dataset_analysis import run_comprehensive_analysis
 
 # ── 1. Data source ────────────────────────────────────────────────────────────
 # Path to your CSV file. The first column must contain entity names;
@@ -189,6 +190,20 @@ def run_analysis() -> None:
     az.export_results(results, JSON_RESULTS_NAME)
 
     print(f"\n✓ Saved '{DENDROGRAM_SAVE_NAME}' and '{JSON_RESULTS_NAME}'")
+
+    # ── Comprehensive analysis ─────────────────────────────────────────────────
+    run_comprehensive_analysis(
+        csv_file=CSV_FILE,
+        category_definitions=category_definitions,
+        n_clusters=N_CLUSTERS,
+        subcluster_depth=DEPTH,
+        metric=METRIC,
+        norm_method=NORMALIZATION_METHOD,
+        n_subclusters=N_SUBCLUSTERS,
+        max_subclusters_per_level=MAX_SUBCLUSTERS_PER_LEVEL,
+        dendrogram_title=DENDROGRAM_TITLE,
+        dendrogram_save_name=DENDROGRAM_SAVE_NAME,
+    )
 
 
 if __name__ == "__main__":

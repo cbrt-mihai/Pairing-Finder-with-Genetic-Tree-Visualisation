@@ -1530,16 +1530,34 @@ class MultiDimensionalAnalyzer:
             print(f"Error: {e}")
 
     def export_results(self, results, filename="analysis_results.json"):
-        """Export analysis results to JSON"""
-        export_data = {
+        """Export analysis results to JSON, including sub-clusters when present."""
+
+        def _serialise_subcluster_node(node: Dict[str, Any]) -> Dict[str, Any]:
+            """Recursively convert a subcluster tree node to a JSON-safe dict."""
+            return {
+                'members': node['members'],
+                'subclusters': {
+                    str(sid): _serialise_subcluster_node(child)
+                    for sid, child in node.get('subclusters', {}).items()
+                }
+            }
+
+        export_data: Dict[str, Any] = {
             'full_clusters': {
                 f'cluster_{k}': v for k, v in results['full_clusters'].items()
             },
             'category_clusters': {
                 cat: {f'cluster_{k}': v for k, v in clusters.items()}
                 for cat, clusters in results['category_clusters'].items()
-            }
+            },
         }
+
+        # Include sub-cluster hierarchy when it has been computed
+        if 'subcluster_tree' in results and results['subcluster_tree']:
+            export_data['subcluster_tree'] = {
+                f'cluster_{cid}': _serialise_subcluster_node(node)
+                for cid, node in results['subcluster_tree'].items()
+            }
 
         os.makedirs(_config.OUTPUT_DIR, exist_ok=True)
         filepath = os.path.join(_config.OUTPUT_DIR, filename)
