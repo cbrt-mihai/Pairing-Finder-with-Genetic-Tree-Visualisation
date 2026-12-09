@@ -39,12 +39,13 @@ TOP_N_GROUP   = 3
 
 # --- (A) Classic (start, end) tuple pairs — existing behaviour ---
 category_definitions_classic = {
-    'HP':           [(0, 2), (10, 12)],   # disjoint ranges: base HP + HP regen
-    'MP':           [(2, 4), (12, 14)],   # base MP + MP regen
-    'Move Speed':   (4, 5),               # single (start, end) pair
-    'Armor':        (5, 7),
-    'Spell Block':  (7, 9),
-    'Attack':       (14, 18),             # Attack Damage + Attack Speed block
+    'HP':           [(0, 2), (10, 12)],   # HP + HP Per Level, HP Regen + HP Regen Per Level
+    'MP':           [(2, 4), (12, 14)],   # MP + MP Per Level, MP Regen + MP Regen Per Level
+    'Move Speed':   (4, 5),               # Move Speed
+    'Armor':        (5, 7),               # Armor + Armour Per Level
+    'Spell Block':  (7, 9),               # Spell Block + Spell Block Per Level
+    'Attack Range': (9, 10),              # Attack Range
+    'Attack':       (14, 18),             # Attack Damage, Attack Damage Per Level, Attack Speed, Attack Speed Per Level
 }
 
 # --- (B) Single int — column by position ---
@@ -309,17 +310,84 @@ def run_example_8() -> None:
     print(f"\n✓ Total unique 5-item tuples: {len(quintuples)}")
 
 
+def run_example_9() -> None:
+    """Sub-clusters — both cluster count and sub-cluster count auto-detected."""
+    print("\n### EXAMPLE 9: Sub-clusters — fully automatic ###")
+    print("  Neither n_clusters nor n_subclusters is specified.")
+    print("  The elbow heuristic independently determines both levels.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_by_name)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(metric=METRIC)
+
+
+def run_example_10() -> None:
+    """Sub-clusters — fixed top-level clusters, auto-detected sub-clusters."""
+    print("\n### EXAMPLE 10: Sub-clusters — stated clusters, auto sub-clusters ###")
+    print(f"  n_clusters=6 is fixed; sub-cluster count is auto-detected per cluster.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(n_clusters=6, metric=METRIC)
+
+
+def run_example_11() -> None:
+    """Sub-clusters — auto-detected clusters, fixed sub-cluster count."""
+    print("\n### EXAMPLE 11: Sub-clusters — auto clusters, stated sub-clusters ###")
+    print(f"  n_subclusters=3 is fixed for every cluster; top-level k is auto-detected.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(n_subclusters=3, metric=METRIC)
+
+
+def run_example_12() -> None:
+    """Sub-clusters — both cluster and sub-cluster count stated explicitly."""
+    print("\n### EXAMPLE 12: Sub-clusters — both counts stated ###")
+    print(f"  n_clusters=5, n_subclusters=2 — fully manual configuration.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(n_clusters=5, n_subclusters=2, metric=METRIC)
+
+
+def run_example_13() -> None:
+    """Sub-clusters — threshold-driven auto-detection at both levels."""
+    print("\n### EXAMPLE 13: Sub-clusters — custom thresholds ###")
+    print("  cluster_threshold=0.6 controls where the top-level tree is cut.")
+    print("  subcluster_threshold=0.3 controls where each sub-tree is cut.")
+    print("  Lower thresholds produce more (finer) groups.\n")
+
+    az = MultiDimensionalAnalyzer(category_definitions_classic)
+    az.load_data_from_csv(CSV_FILE)
+    az.normalize_all_data(method='minmax_positive')
+    az.print_subclusters(
+        cluster_threshold=0.6,
+        subcluster_threshold=0.3,
+        metric=METRIC,
+    )
+
+
 # ── menu ──────────────────────────────────────────────────────────────────────
 
 EXAMPLES = {
-    1: (run_example_1, "Auto-inferred categories (baseline)"),
-    2: (run_example_2, "Classic (start, end) range tuples"),
-    3: (run_example_3, "Single integer column position  [NEW]"),
-    4: (run_example_4, "CSV header name strings         [NEW]"),
-    5: (run_example_5, "Python range() objects          [NEW]"),
-    6: (run_example_6, "Step tuples (start, end, step)  [NEW]"),
-    7: (run_example_7, "Mixed selectors: int+str+range+tuple [NEW]"),
-    8: (run_example_8, "5-item similarity tuples        [NEW]"),
+    1:  (run_example_1,  "Auto-inferred categories (baseline)"),
+    2:  (run_example_2,  "Classic (start, end) range tuples"),
+    3:  (run_example_3,  "Single integer column position"),
+    4:  (run_example_4,  "CSV header name strings"),
+    5:  (run_example_5,  "Python range() objects"),
+    6:  (run_example_6,  "Step tuples (start, end, step)"),
+    7:  (run_example_7,  "Mixed selectors: int+str+range+tuple"),
+    8:  (run_example_8,  "5-item similarity tuples"),
+    9:  (run_example_9,  "Sub-clusters — fully automatic      [NEW]"),
+    10: (run_example_10, "Sub-clusters — stated k, auto sub   [NEW]"),
+    11: (run_example_11, "Sub-clusters — auto k, stated sub   [NEW]"),
+    12: (run_example_12, "Sub-clusters — both counts stated   [NEW]"),
+    13: (run_example_13, "Sub-clusters — custom thresholds    [NEW]"),
 }
 
 
@@ -332,10 +400,10 @@ def show_menu() -> int:
     print(f"{'=' * 80}")
 
     while True:
-        raw = input("Enter example number to run (1–8): ").strip()
+        raw = input("Enter example number to run (1–13): ").strip()
         if raw.isdigit() and int(raw) in EXAMPLES:
             return int(raw)
-        print(f"  ✗ Invalid choice '{raw}'. Please enter a number between 1 and 8.")
+        print(f"  ✗ Invalid choice '{raw}'. Please enter a number between 1 and 13.")
 
 
 if __name__ == "__main__":

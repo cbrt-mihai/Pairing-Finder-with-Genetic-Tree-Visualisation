@@ -1587,6 +1587,311 @@ class MultiDimensionalAnalyzer:
 
         return sorted_importance
 
+    def cluster_entities(self, n_clusters=4, metric='cosine', linkage_method='average'):
+        """
+        Alias for cluster_full_vectors.  Provided so that callers that check for
+        this method name (e.g. older wizard versions) work correctly.
+
+        Args:
+            n_clusters: Number of clusters to create
+            metric: 'cosine', 'euclidean', etc.
+            linkage_method: 'average', 'complete', 'single', 'ward'
+
+        Returns:
+            clusters: Dict[cluster_id -> List[names]]
+            linkage_matrix: For dendrogram visualization
+            plot_names: List of entity names (with multiplicity annotations)
+        """
+        return self.cluster_full_vectors(
+            n_clusters=n_clusters,
+            metric=metric,
+            linkage_method=linkage_method,
+        )
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Sub-cluster helpers
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _auto_detect_k(
+        self,
+        linkage_matrix: np.ndarray,
+        max_k: Optional[int] = None,
+        threshold: Optional[float] = None,
+    ) -> int:
+        """
+        Automatically choose the number of flat clusters from a linkage matrix.
+
+        Two strategies are combined:
+        1. **Threshold-based**: if *threshold* is given, return the number of
+           clusters formed when the dendrogram is cut at that height (i.e. the
+           number of merges whose height exceeds *threshold*) plus 1.
+        2. **Elbow / largest-gap**: find the merge step whose merge distance
+           (height) is largest relative to its neighbours — the "elbow" in the
+           dendrogram.  The cut is placed just below that merge, so the returned
+           k is the number of clusters just before that large jump.
+
+        Args:
+            linkage_matrix: Scipy linkage matrix (n-1 × 4).
+            max_k:          Upper bound on the returned k (defaults to n).
+            threshold:      If provided, overrides the elbow heuristic and cuts
+                            the tree at this height.
+
+        Returns:
+            Optimal (or threshold-based) number of clusters ≥ 1.
+        """
+        n = len(linkage_matrix) + 1  # number of original observations
+        if max_k is None:
+            max_k = n
+        max_k = max(1, min(max_k, n))
+
+        if threshold is not None:
+            # Count how many merge heights exceed the threshold → those merges
+            # happen *above* the cut, so k = number_above + 1.
+            heights = linkage_matrix[:, 2]
+            k = int(np.sum(heights > threshold)) + 1
+            return max(1, min(k, max_k))
+
+        # Elbow: look at the sorted merge heights (ascending order in linkage).
+        heights = linkage_matrix[:, 2]
+        if len(heights) < 2:
+            return 1
+
+        # Differences between consecutive merge heights (last merges first).
+        # A large jump at position i means cutting there yields a good k.
+        diffs = np.diff(heights)
+        # We want the largest gap; that gap index corresponds to the merge step
+        # where the gap occurs.  Cutting just before this merge gives:
+        #   k = (n - 1 - argmax_gap)   where indices are 0-based in diffs.
+        best_gap_idx = int(np.argmax(diffs))
+        k = n - 1 - best_gap_idx  # number of clusters before the big merge
+        k = max(2, min(k, max_k))
+        return k
+
+    def cluster_with_subclusters(
+        self,
+        n_clusters: Optional[int] = None,
+        n_subclusters: Optional[int] = None,
+        cluster_threshold: Optional[float] = None,
+        subcluster_threshold: Optional[float] = None,
+        metric: str = 'cosine',
+        linkage_method: str = 'average',
+        use_normalized: bool = True,
+    ) -> Dict[int, Dict[str, Any]]:
+        """
+        Cluster entities into top-level clusters and, within each, into
+        sub-clusters.
+
+        All four combinations of stated / auto-detected counts are supported:
+
+        +--------------------------+------------------------------+-----------------------------------------+
+        | n_clusters               | n_subclusters                | Behaviour                               |
+        +==========================+==============================+=========================================+
+        | ``None`` (auto)          | ``None`` (auto)              | Both levels auto-detected               |
+        | ``None`` (auto)          | ``int``                      | Clusters auto, sub-clusters fixed       |
+        | ``int``                  | ``None`` (auto)              | Clusters fixed, sub-clusters auto       |
+        | ``int``                  | ``int``                      | Both fixed                              |
+        +--------------------------+------------------------------+-----------------------------------------+
+
+        Thresholds provide an alternative way to steer auto-detection:
+
+        * ``cluster_threshold``    – dendrogram height at which to cut for top-level
+                                     clusters when *n_clusters* is ``None``.
+        * ``subcluster_threshold`` – dendrogram height at which to cut for
+                                     sub-clusters when *n_subclusters* is ``None``.
+
+        Args:
+            n_clusters:           Number of top-level clusters, or ``None`` to
+                                  auto-detect.
+            n_subclusters:        Number of sub-clusters *per cluster*, or ``None``
+                                  to auto-detect independently for each cluster.
+            cluster_threshold:    Height threshold for top-level auto-detection.
+            subcluster_threshold: Height threshold for sub-cluster auto-detection.
+            metric:               Pairwise distance metric (``'cosine'``,
+                                  ``'euclidean'``, …).
+            linkage_method:       Linkage algorithm (``'average'``, ``'ward'``, …).
+            use_normalized:       If ``True`` (default), cluster on normalized
+                                  vectors; otherwise use raw vectors.
+
+        Returns:
+            Nested dict::
+
+                {
+                  cluster_id: {
+                    'members':     [list of entity names],
+                    'subclusters': {
+                      subcluster_id: [list of entity names],
+                      ...
+                    }
+                  },
+                  ...
+                }
+        """
+        data_source = self.normalized_data if use_normalized else self.data
+        if not data_source:
+            raise ValueError("No data loaded. Call load_data_from_csv() or load_data_from_dict() first.")
+
+        names = list(data_source.keys())
+        vectors = np.array([data_source[n] for n in names], dtype=float)
+
+        # ── Sanitise vectors ──────────────────────────────────────────────────
+        if np.any(~np.isfinite(vectors)):
+            vectors = np.nan_to_num(vectors, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if metric == 'cosine':
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            zero_mask = (norms == 0).flatten()
+            if zero_mask.any():
+                vectors[zero_mask] += 1e-10
+
+        # ── Build top-level linkage ───────────────────────────────────────────
+        if linkage_method == 'ward':
+            top_linkage = linkage(vectors, method='ward')
+        else:
+            distances = pdist(vectors, metric=metric)
+            distances = np.nan_to_num(distances, nan=1.0, posinf=1.0, neginf=1.0)
+            top_linkage = linkage(distances, method=linkage_method)
+
+        # ── Determine top-level k ─────────────────────────────────────────────
+        N = len(names)
+        if n_clusters is not None:
+            k_top = max(1, min(n_clusters, N))
+            print(f"  Top-level clusters: {k_top} (stated)")
+        else:
+            k_top = self._auto_detect_k(
+                top_linkage,
+                max_k=min(N, max(2, int(np.sqrt(N)))),
+                threshold=cluster_threshold,
+            )
+            label = f"threshold={cluster_threshold}" if cluster_threshold is not None else "elbow heuristic"
+            print(f"  Top-level clusters: {k_top} (auto-detected via {label})")
+
+        # ── Form top-level flat clusters ──────────────────────────────────────
+        if N <= 1:
+            top_labels = np.ones(N, dtype=int)
+        else:
+            top_labels = fcluster(top_linkage, k_top, criterion='maxclust')
+
+        top_cluster_map: Dict[int, List[str]] = {}
+        for name, label in zip(names, top_labels):
+            top_cluster_map.setdefault(int(label), []).append(name)
+
+        # ── Build sub-clusters within each top-level cluster ──────────────────
+        print(f"\n{'=' * 80}")
+        print("CLUSTERING WITH SUB-CLUSTERS")
+        print(f"{'=' * 80}")
+
+        result: Dict[int, Dict[str, Any]] = {}
+
+        for cid in sorted(top_cluster_map.keys()):
+            members = top_cluster_map[cid]
+            print(f"\n  Cluster {cid}: {len(members)} member(s)")
+
+            sub_map: Dict[int, List[str]] = {}
+
+            if len(members) <= 1:
+                # Trivial cluster – single sub-cluster
+                sub_map[1] = list(members)
+            else:
+                # Vectors for this cluster
+                sub_vecs = np.array([data_source[m] for m in members], dtype=float)
+                if np.any(~np.isfinite(sub_vecs)):
+                    sub_vecs = np.nan_to_num(sub_vecs, nan=0.0, posinf=0.0, neginf=0.0)
+
+                if metric == 'cosine':
+                    sub_norms = np.linalg.norm(sub_vecs, axis=1, keepdims=True)
+                    zmask = (sub_norms == 0).flatten()
+                    if zmask.any():
+                        sub_vecs[zmask] += 1e-10
+
+                if linkage_method == 'ward':
+                    sub_linkage = linkage(sub_vecs, method='ward')
+                else:
+                    sub_dists = pdist(sub_vecs, metric=metric)
+                    sub_dists = np.nan_to_num(sub_dists, nan=1.0, posinf=1.0, neginf=1.0)
+                    sub_linkage = linkage(sub_dists, method=linkage_method)
+
+                # Determine sub-cluster count
+                M = len(members)
+                if n_subclusters is not None:
+                    k_sub = max(1, min(n_subclusters, M))
+                    sub_label_src = "stated"
+                else:
+                    k_sub = self._auto_detect_k(
+                        sub_linkage,
+                        max_k=min(M, max(2, int(np.sqrt(M)))),
+                        threshold=subcluster_threshold,
+                    )
+                    sub_label_src = (
+                        f"threshold={subcluster_threshold}"
+                        if subcluster_threshold is not None
+                        else "elbow heuristic"
+                    )
+
+                # Clamp to avoid requesting more clusters than members
+                k_sub = min(k_sub, M)
+
+                if k_sub <= 1 or M <= 1:
+                    sub_map[1] = list(members)
+                    print(f"    Sub-clusters: 1 (all members in one sub-cluster)")
+                else:
+                    sub_labels = fcluster(sub_linkage, k_sub, criterion='maxclust')
+                    for m, sl in zip(members, sub_labels):
+                        sub_map.setdefault(int(sl), []).append(m)
+                    print(f"    Sub-clusters: {len(sub_map)} (auto={n_subclusters is None}, src={sub_label_src})")
+
+            for sid in sorted(sub_map.keys()):
+                sub_members = sub_map[sid]
+                print(f"      Sub-cluster {cid}.{sid}: {len(sub_members)} member(s) → {', '.join(sub_members)}")
+
+            result[cid] = {
+                'members': members,
+                'subclusters': sub_map,
+            }
+
+        return result
+
+    def print_subclusters(
+        self,
+        n_clusters: Optional[int] = None,
+        n_subclusters: Optional[int] = None,
+        cluster_threshold: Optional[float] = None,
+        subcluster_threshold: Optional[float] = None,
+        metric: str = 'cosine',
+        linkage_method: str = 'average',
+    ) -> Dict[int, Dict[str, Any]]:
+        """
+        Convenience wrapper around :meth:`cluster_with_subclusters` that runs the
+        analysis and pretty-prints a compact summary.
+
+        All parameters are forwarded unchanged — see
+        :meth:`cluster_with_subclusters` for full documentation.
+
+        Returns:
+            The same nested dict returned by :meth:`cluster_with_subclusters`.
+        """
+        result = self.cluster_with_subclusters(
+            n_clusters=n_clusters,
+            n_subclusters=n_subclusters,
+            cluster_threshold=cluster_threshold,
+            subcluster_threshold=subcluster_threshold,
+            metric=metric,
+            linkage_method=linkage_method,
+        )
+
+        print(f"\n{'=' * 80}")
+        print("SUB-CLUSTER SUMMARY")
+        print(f"{'=' * 80}")
+        for cid in sorted(result.keys()):
+            info = result[cid]
+            members = info['members']
+            sub_map = info['subclusters']
+            print(f"\nCluster {cid}  ({len(members)} members total)")
+            for sid in sorted(sub_map.keys()):
+                sub_members = sub_map[sid]
+                print(f"  └─ Sub-cluster {cid}.{sid}  ({len(sub_members)} members): {', '.join(sub_members)}")
+
+        return result
+
     def collapse_single_names(self, names, rep_members, rep_names):
         if len(names) <= 1:
             linkage_matrix = np.zeros((0, 4))
